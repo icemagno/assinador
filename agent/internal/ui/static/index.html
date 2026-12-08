@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Assinador Digital — Agente Local</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <span aria-hidden="true">🛡️</span>
+      <span>Assinador Digital — Agente Local</span>
+    </div>
+    <div class="topbar-actions">
+      <span id="header-key-badge" class="badge badge-locked hidden"></span>
+      <a href="/log" target="_blank" rel="noopener">Log em tempo real</a>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Tela de Login -->
+    <section id="login-view" class="card">
+      <h1>Autenticação por Certificado Digital</h1>
+      <p class="subtitle">
+        Selecione seu arquivo de chaveiro (keystore PKCS#12) e confirme sua identidade com a senha na janela do agente.
+      </p>
+
+      <div id="provider-tabs" class="provider-tabs" role="tablist" aria-label="Método de certificado">
+        <button type="button" class="provider-tab active" data-provider="pkcs12">
+          <span class="provider-tab-title">
+            <span>📁 Certificado em arquivo (PKCS#12)</span>
+          </span>
+          <span class="provider-tab-desc">Arquivo .p12 ou .pfx no computador</span>
+        </button>
+
+        <button type="button" class="provider-tab" data-provider="pkcs11" disabled title="Previsto para versão futura">
+          <span class="provider-tab-title">
+            <span>🔌 Token USB</span>
+            <span class="tag-soon">Em breve</span>
+          </span>
+          <span class="provider-tab-desc">Smartcard / Token criptográfico PKCS#11</span>
+        </button>
+      </div>
+
+      <label class="field-label" for="keystore-path">Keystore / Chaveiro selecionado</label>
+      <div class="keystore-row">
+        <input
+          id="keystore-path"
+          class="keystore-input"
+          type="text"
+          readonly
+          placeholder="Nenhum keystore selecionado..."
+        >
+        <button
+          id="btn-select-keystore"
+          type="button"
+          class="btn btn-secondary"
+          title="Selecionar keystore PKCS#12 (.p12 / .pfx)"
+        >
+          <span aria-hidden="true">🔑</span>
+          <span>Selecionar</span>
+        </button>
+      </div>
+
+      <button id="btn-login" type="button" class="btn btn-primary btn-full" disabled>
+        Entrar com Certificado Digital
+      </button>
+
+      <div id="login-feedback" class="alert hidden" role="status"></div>
+
+      <p class="security-note">
+        🔒 <strong>Segurança local:</strong> a senha (PIN) é solicitada em uma janela nativa do sistema operacional
+        pelo agente local e nunca passa pelo navegador nem pela rede. O keystore permanece aberto por no máximo
+        <strong>1 minuto</strong> sem uso.
+      </p>
+    </section>
+
+    <!-- Tela de Usuário Autenticado (fase de login) -->
+    <section id="session-view" class="card hidden">
+      <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:1rem; flex-wrap:wrap;">
+        <div>
+          <div style="font-size:0.82rem; text-transform:uppercase; color:#475569; font-weight:600;">
+            Usuário autenticado
+          </div>
+          <div id="user-fullname" class="user-name-highlight">—</div>
+        </div>
+        <span id="session-key-badge" class="badge badge-open">🔓 Chave aberta</span>
+      </div>
+
+      <div class="meta-grid">
+        <div class="meta-label">Keystore:</div>
+        <div id="user-keystore" class="meta-val">—</div>
+
+        <div class="meta-label">CPF:</div>
+        <div id="user-cpf" class="meta-val">—</div>
+
+        <div class="meta-label">AC Emissora:</div>
+        <div id="user-issuer" class="meta-val">—</div>
+
+        <div class="meta-label">Validade:</div>
+        <div id="user-validity" class="meta-val">—</div>
+
+        <div class="meta-label">Fingerprint SHA-256:</div>
+        <div id="user-fp" class="meta-val mono">—</div>
+      </div>
+
+      <div class="actions-row">
+        <a href="/log" target="_blank" rel="noopener" class="btn btn-secondary" style="text-decoration:none;">
+          Abrir Log (200 linhas)
+        </a>
+        <button id="btn-logout" type="button" class="btn btn-danger">
+          Sair
+        </button>
+      </div>
+
+      <div id="session-feedback" class="alert hidden" role="status"></div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

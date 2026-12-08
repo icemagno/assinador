@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Log em Tempo Real — Assinador Digital</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <span aria-hidden="true">📋</span>
+      <span>Agente Local — Log Interno (últimas 200 linhas)</span>
+    </div>
+    <div class="topbar-actions">
+      <a href="/">← Voltar para a página principal</a>
+    </div>
+  </header>
+
+  <main class="container-wide">
+    <section class="card">
+      <div class="log-controls">
+        <label for="level-filter" style="font-size:0.88rem;font-weight:600;">Nível:</label>
+        <select id="level-filter">
+          <option value="ALL">Todos</option>
+          <option value="INFO">INFO</option>
+          <option value="WARN">WARN</option>
+          <option value="ERROR">ERROR</option>
+        </select>
+
+        <button id="btn-pause" type="button" class="btn btn-secondary">Pausar</button>
+        <button id="btn-copy" type="button" class="btn btn-secondary">Copiar log</button>
+        <span id="conn-status" class="log-status">Conectando…</span>
+      </div>
+
+      <div id="log-box" class="log-box" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+      const MAX_LINES = 200;
+      const box = document.getElementById("log-box");
+      const filterEl = document.getElementById("level-filter");
+      const btnPause = document.getElementById("btn-pause");
+      const btnCopy = document.getElementById("btn-copy");
+      const statusEl = document.getElementById("conn-status");
+
+      let entries = [];
+      let paused = false;
+
+      function render() {
+        const level = filterEl.value;
+        box.textContent = "";
+        const frag = document.createDocumentFragment();
+        for (const e of entries) {
+          if (level !== "ALL" && e.level !== level) continue;
+          const div = document.createElement("div");
+          div.className = "log-line level-" + e.level;
+          div.textContent = e.formatted;
+          frag.appendChild(div);
+        }
+        box.appendChild(frag);
+        if (!paused) {
+          box.scrollTop = box.scrollHeight;
+        }
+      }
+
+      function addEntry(e) {
+        entries.push(e);
+        if (entries.length > MAX_LINES) {
+          entries.shift();
+        }
+        if (!paused) {
+          render();
+        }
+      }
+
+      filterEl.addEventListener("change", render);
+
+      btnPause.addEventListener("click", () => {
+        paused = !paused;
+        btnPause.textContent = paused ? "Retomar" : "Pausar";
+        if (!paused) render();
+      });
+
+      btnCopy.addEventListener("click", async () => {
+        const text = entries.map((e) => e.formatted).join("\n");
+        try {
+          await navigator.clipboard.writeText(text);
+          btnCopy.textContent = "Copiado!";
+          setTimeout(() => (btnCopy.textContent = "Copiar log"), 1500);
+        } catch {
+          btnCopy.textContent = "Falha ao copiar";
+          setTimeout(() => (btnCopy.textContent = "Copiar log"), 1500);
+        }
+      });
+
+      const es = new EventSource("/local/api/log/stream");
+      es.onopen = () => {
+        statusEl.textContent = "🟢 Conectado em tempo real (localhost)";
+      };
+      es.onmessage = (ev) => {
+        try {
+          const entry = JSON.parse(ev.data);
+          addEntry(entry);
+        } catch {}
+      };
+      es.onerror = () => {
+        statusEl.textContent = "🔴 Reconectando…";
+      };
+    })();
+  </script>
+</body>
+</html>
