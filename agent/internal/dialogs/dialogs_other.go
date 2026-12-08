@@ -66,3 +66,24 @@ func (n *Native) PromptPIN(ctx context.Context, keystoreLabel, reason string) ([
 	}
 	return []byte(pwd), nil
 }
+
+func (n *Native) ConfirmAction(ctx context.Context, title, message string) (bool, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	err := zenity.Question(
+		message,
+		zenity.Context(ctx),
+		zenity.Title(title),
+		zenity.OKLabel("Confirmar"),
+		zenity.CancelLabel("Cancelar"),
+		zenity.QuestionIcon,
+	)
+	if err != nil {
+		if errors.Is(err, zenity.ErrCanceled) {
+			return false, nil
+		}
+		return false, fmt.Errorf("erro ao exibir janela de confirmação: %w", err)
+	}
+	return true, nil
+}

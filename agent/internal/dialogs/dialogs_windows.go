@@ -49,6 +49,7 @@ var (
 	procPostQuitMessage         = user32.NewProc("PostQuitMessage")
 	procPostMessageW            = user32.NewProc("PostMessageW")
 	procSendMessageW            = user32.NewProc("SendMessageW")
+	procMessageBoxW             = user32.NewProc("MessageBoxW")
 	procGetWindowTextLengthW    = user32.NewProc("GetWindowTextLengthW")
 	procGetWindowTextW          = user32.NewProc("GetWindowTextW")
 	procGetSystemMetrics        = user32.NewProc("GetSystemMetrics")
@@ -91,6 +92,12 @@ const (
 
 	idOK     = 1
 	idCancel = 2
+	idYes    = 6
+
+	mbYesNo         = 0x00000004
+	mbIconQuestion  = 0x00000020
+	mbSetForeground = 0x00010000
+	mbTopmost       = 0x00040000
 
 	swShowNormal  = 1
 	swpNoSize     = 0x0001
@@ -207,6 +214,28 @@ func (n *Native) SelectKeystoreFile(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("erro ao abrir seletor de arquivo: %w", err)
 	}
 	return path, nil
+}
+
+// ConfirmAction exibe uma caixa de confirmação nativa Win32 sempre em primeiro plano
+// (MB_TOPMOST | MB_SETFOREGROUND) para confirmar a titularidade dentro da janela de 60 s.
+func (n *Native) ConfirmAction(ctx context.Context, title, message string) (bool, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	ret, _, _ := procMessageBoxW.Call(
+		0,
+		uintptr(unsafe.Pointer(mustUTF16Ptr(message))),
+		uintptr(unsafe.Pointer(mustUTF16Ptr(title))),
+		mbYesNo|mbIconQuestion|mbTopmost|mbSetForeground,
+	)
+	return ret == idYes, nil
 }
 
 // estado ativo do diálogo PIN (protegido por Native.mu — apenas 1 diálogo aberto por vez).

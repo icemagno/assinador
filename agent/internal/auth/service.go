@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"crypto"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"time"
@@ -132,6 +134,75 @@ func (s *Service) Logout() {
 	if prev != nil {
 		s.log.Infof("auth", "Logout efetuado para %s; keystore fechado.", prev.FullName)
 	}
+}
+
+// UsePrivateKey executa uma operação criptográfica (ex.: assinatura de documento) respeitando
+// a tolerância de 1 minuto com keystore aberto:
+//   - Se o keystore ainda está aberto (< 60 s): solicita apenas confirmação nativa de titularidade,
+//     executa fn com a chave privada e reinicia o contador para 60 s.
+//   - Se o keystore expirou (> 60 s): solicita a senha (PIN) novamente na janela nativa SEM logout,
+//     verifica que o certificado é do mesmo usuário logado, executa fn e reinicia o contador para 60 s.
+func (s *Service) UsePrivateKey(ctx context.Context, reason string, fn func(cert *x509.Certificate, signer crypto.Signer) error) (bool, error) {
+	st := s.sessions.Status()
+	if !st.LoggedIn || st.User == nil {
+		return false, session.ErrNotLoggedIn
+	}
+
+	reauthenticated := false
+
+	if s.sessions.IsKeyOpen() {
+		dctx, cancel := context.WithTimeout(ctx, dialogTimeout)
+		confirmed, err := s.dialogs.ConfirmAction(
+			dctx,
+			"Assinador Digital — Confirmar Assinatura",
+			fmt.Sprintf("Confirmo que sou %s, titular do certificado digital, e desejo prosseguir:\n\n%s", st.User.FullName, reason),
+		)
+		cancel()
+		if err != nil {
+			s.log.Errorf("auth", "Erro na janela de confirmação: %v", err)
+			return false, err
+		}
+		if !confirmed {
+			s.log.Infof("auth", "Assinatura cancelada na confirmação por %s.", st.User.FullName)
+			return false, keys.ErrDialogCanceled
+		}
+	}
+
+	err := s.sessions.Use(fn)
+	if errors.Is(err, session.ErrKeyLocked) {
+		src, ok := s.sessions.SelectedSource()
+		if !ok {
+			return false, ErrNoKeystoreSelected
+		}
+		provider, perr := s.registry.Get(src.Type)
+		if perr != nil {
+			return false, perr
+		}
+
+		s.log.Infof("auth", "Keystore expirado (> 1 min) para %s; solicitando PIN novamente sem logout.", st.User.FullName)
+		sess, oerr := s.openWithPINRetries(ctx, provider, src, reason)
+		if oerr != nil {
+			return false, oerr
+		}
+		if uerr := s.sessions.Unlock(sess); uerr != nil {
+			s.log.Warnf("auth", "Reabertura recusada para %s: %v", st.User.FullName, uerr)
+			return false, uerr
+		}
+		reauthenticated = true
+		err = s.sessions.Use(fn)
+	}
+
+	if err != nil {
+		s.log.Errorf("auth", "Falha ao utilizar chave privada: %v", err)
+		return reauthenticated, err
+	}
+
+	if reauthenticated {
+		s.log.Infof("auth", "Keystore reaberto com PIN para %s; chave privada utilizada e TTL reiniciado.", st.User.FullName)
+	} else {
+		s.log.Infof("auth", "Titularidade confirmada para %s; chave privada utilizada e TTL reiniciado.", st.User.FullName)
+	}
+	return reauthenticated, nil
 }
 
 func (s *Service) openWithPINRetries(ctx context.Context, provider keys.KeyProvider, src keys.KeySource, reason string) (keys.KeySession, error) {

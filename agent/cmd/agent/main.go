@@ -20,6 +20,7 @@ import (
 	"assinador/agent/internal/keys/pkcs12"
 	"assinador/agent/internal/keys/session"
 	"assinador/agent/internal/logbuf"
+	"assinador/agent/internal/workspace"
 )
 
 func main() {
@@ -52,8 +53,9 @@ func main() {
 	}))
 
 	authSvc := auth.NewService(registry, sessMgr, dlg, log)
+	repo := workspace.NewMemoryRepository()
 
-	srv, err := httpserver.New(tcpAddr.Port, authSvc, log)
+	srv, err := httpserver.New(tcpAddr.Port, authSvc, repo, log)
 	if err != nil {
 		log.Errorf("agent", "Falha ao inicializar servidor HTTP: %v", err)
 		os.Exit(1)

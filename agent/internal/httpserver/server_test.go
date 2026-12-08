@@ -12,6 +12,7 @@ import (
 	"assinador/agent/internal/keys/pkcs12"
 	"assinador/agent/internal/keys/session"
 	"assinador/agent/internal/logbuf"
+	"assinador/agent/internal/workspace"
 )
 
 func TestValidateLoopbackAddr(t *testing.T) {
@@ -36,8 +37,9 @@ func TestSecurityMiddlewaresAndBootstrap(t *testing.T) {
 	reg.Register(pkcs12.New(nil))
 	sessMgr := session.NewManager(60 * time.Second)
 	authSvc := auth.NewService(reg, sessMgr, nil, log)
+	repo := workspace.NewMemoryRepository()
 
-	srv, err := httpserver.New(47801, authSvc, log)
+	srv, err := httpserver.New(47801, authSvc, repo, log)
 	if err != nil {
 		t.Fatal(err)
 	}
