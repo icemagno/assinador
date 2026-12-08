@@ -87,3 +87,8 @@ func (n *Native) ConfirmAction(ctx context.Context, title, message string) (bool
 	}
 	return true, nil
 }
+
+// ShowError exibe um alerta nativo em erros de inicialização.
+func ShowError(title, message string) {
+	_ = zenity.Error(message, zenity.Title(title))
+}

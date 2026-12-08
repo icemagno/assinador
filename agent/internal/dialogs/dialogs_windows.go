@@ -94,7 +94,9 @@ const (
 	idCancel = 2
 	idYes    = 6
 
+	mbOK            = 0x00000000
 	mbYesNo         = 0x00000004
+	mbIconError     = 0x00000010
 	mbIconQuestion  = 0x00000020
 	mbSetForeground = 0x00010000
 	mbTopmost       = 0x00040000
@@ -236,6 +238,18 @@ func (n *Native) ConfirmAction(ctx context.Context, title, message string) (bool
 		mbYesNo|mbIconQuestion|mbTopmost|mbSetForeground,
 	)
 	return ret == idYes, nil
+}
+
+// ShowError exibe um alerta nativo em primeiro plano (usado em erros de inicialização quando sem console).
+func ShowError(title, message string) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	procMessageBoxW.Call(
+		0,
+		uintptr(unsafe.Pointer(mustUTF16Ptr(message))),
+		uintptr(unsafe.Pointer(mustUTF16Ptr(title))),
+		mbOK|mbIconError|mbTopmost|mbSetForeground,
+	)
 }
 
 // estado ativo do diálogo PIN (protegido por Native.mu — apenas 1 diálogo aberto por vez).

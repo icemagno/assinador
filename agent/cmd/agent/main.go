@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
@@ -20,25 +21,29 @@ import (
 	"assinador/agent/internal/keys/pkcs12"
 	"assinador/agent/internal/keys/session"
 	"assinador/agent/internal/logbuf"
+	"assinador/agent/internal/tray"
 	"assinador/agent/internal/workspace"
 )
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:47801", "Endereço loopback para o servidor HTTP local (apenas 127.0.0.1 ou ::1)")
 	ttl := flag.Duration("ttl", session.DefaultTTL, "Tempo máximo que o keystore permanece aberto sem uso")
-	openBrowser := flag.Bool("open", true, "Abrir automaticamente o navegador na tela de login")
+	openBrowser := flag.Bool("open", true, "Abrir automaticamente o navegador na inicialização")
 	flag.Parse()
 
-	log := logbuf.New(logbuf.DefaultCapacity, os.Stdout)
+	log := logbuf.New(logbuf.DefaultCapacity, nil)
 
 	if err := httpserver.ValidateLoopbackAddr(*addr); err != nil {
-		log.Errorf("agent", "Configuração rejeitada: %v", err)
+		dialogs.ShowError("Assinador Digital — Erro de configuração", err.Error())
 		os.Exit(1)
 	}
 
 	listener, err := net.Listen("tcp", *addr)
 	if err != nil {
-		log.Errorf("agent", "Falha ao abrir porta local %s: %v", *addr, err)
+		dialogs.ShowError(
+			"Assinador Digital",
+			fmt.Sprintf("Não foi possível iniciar em %s.\n\nSe o Assinador Digital já estiver aberto, use o ícone na bandeja do sistema.\n\nDetalhes: %v", *addr, err),
+		)
 		os.Exit(1)
 	}
 	tcpAddr := listener.Addr().(*net.TCPAddr)
@@ -57,7 +62,8 @@ func main() {
 
 	srv, err := httpserver.New(tcpAddr.Port, authSvc, repo, log)
 	if err != nil {
-		log.Errorf("agent", "Falha ao inicializar servidor HTTP: %v", err)
+		_ = listener.Close()
+		dialogs.ShowError("Assinador Digital — Erro interno", err.Error())
 		os.Exit(1)
 	}
 
@@ -70,40 +76,57 @@ func main() {
 	logURL := fmt.Sprintf("http://127.0.0.1:%d/bootstrap?code=%s&next=/log", tcpAddr.Port, srv.BootstrapCode())
 
 	log.Infof("agent", "Agente local iniciado em 127.0.0.1:%d (somente localhost, TTL da chave=%s).", tcpAddr.Port, *ttl)
-	// Exibe as URLs com código de sessão apenas no terminal (nunca grava segredo no buffer de log).
-	fmt.Printf("\n  Página principal:   %s\n  Log em tempo real:  %s\n\n", loginURL, logURL)
 
-	if *openBrowser {
+	openMain := func() {
 		if err := openURLInBrowser(loginURL); err != nil {
-			log.Warnf("agent", "Não foi possível abrir o navegador automaticamente (%v). Copie o link acima.", err)
+			log.Warnf("agent", "Não foi possível abrir a página principal no navegador: %v", err)
+		}
+	}
+	openLog := func() {
+		if err := openURLInBrowser(logURL); err != nil {
+			log.Warnf("agent", "Não foi possível abrir a página de log no navegador: %v", err)
 		}
 	}
 
-	errCh := make(chan error, 1)
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		shutdownOnce.Do(func() {
+			log.Infof("agent", "Encerrando agente local e fechando keystore...")
+			sessMgr.Logout()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = httpSrv.Shutdown(ctx)
+			log.Infof("agent", "Agente encerrado.")
+		})
+	}
+
 	go func() {
 		if err := httpSrv.Serve(listener); err != nil && err != http.ErrServerClosed {
-			errCh <- err
+			log.Errorf("agent", "Erro no servidor HTTP: %v", err)
+			tray.Quit()
 		}
-		close(errCh)
 	}()
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		sig := <-sigCh
+		log.Infof("agent", "Sinal recebido (%s); encerrando agente...", sig)
+		tray.Quit()
+	}()
 
-	select {
-	case sig := <-sigCh:
-		log.Infof("agent", "Sinal recebido (%s); encerrando agente e fechando keystore...", sig)
-	case err := <-errCh:
-		if err != nil {
-			log.Errorf("agent", "Erro no servidor HTTP: %v", err)
-		}
+	if *openBrowser {
+		openMain()
 	}
 
-	sessMgr.Logout()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = httpSrv.Shutdown(ctx)
-	log.Infof("agent", "Agente encerrado.")
+	// Executa o loop da bandeja na goroutine principal (exigência do loop gráfico do SO).
+	tray.Run(tray.Config{
+		OpenMain: openMain,
+		OpenLog:  openLog,
+		Status:   authSvc.Status,
+		OnQuit:   shutdown,
+		Log:      log,
+	})
 }
 
 func openURLInBrowser(url string) error {

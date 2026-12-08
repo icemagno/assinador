@@ -6,6 +6,7 @@
   const workspaceContainer = document.getElementById("workspace-container");
   const summaryBar = document.getElementById("summary-bar");
   const workspaceGrid = document.getElementById("workspace-grid");
+  const agentConnBadge = document.getElementById("agent-conn-badge");
   const headerUserName = document.getElementById("header-user-name");
   const headerKeyBadge = document.getElementById("header-key-badge");
   const btnHeaderLogout = document.getElementById("btn-header-logout");
@@ -66,6 +67,7 @@
   const uploadFeedback = document.getElementById("upload-feedback");
 
   let busy = false;
+  let agentOnline = true;
   let wasLoggedIn = false;
   let treeData = null;
   let expandedFolders = new Set();
@@ -146,34 +148,66 @@
 
   function setBusy(state) {
     busy = state;
-    btnSelect.disabled = state;
-    btnLogin.disabled = state || !keystoreInput.value;
-    btnHeaderLogout.disabled = state;
-    btnNewDoc.disabled = state;
+    btnSelect.disabled = state || !agentOnline;
+    btnLogin.disabled = state || !agentOnline || !keystoreInput.value;
+    btnHeaderLogout.disabled = state || !agentOnline;
+    btnNewDoc.disabled = state || !agentOnline;
+  }
+
+  function resetToLoginScreen(reasonKind, reasonText) {
+    closeUploadModal();
+    loginContainer.classList.remove("hidden");
+    workspaceContainer.classList.add("hidden");
+    summaryBar.classList.add("hidden");
+    headerUserName.classList.add("hidden");
+    headerKeyBadge.classList.add("hidden");
+    btnHeaderLogout.classList.add("hidden");
+
+    wasLoggedIn = false;
+    treeData = null;
+    selectedDocId = null;
+    selectedDocDetail = null;
+    renderDocumentDetail(null);
+    expandedInitialized = false;
+
+    btnSelect.disabled = busy || !agentOnline;
+    btnLogin.disabled = busy || !agentOnline || !keystoreInput.value;
+
+    if (reasonText) {
+      showAlert(loginFeedback, reasonKind || "error", reasonText);
+    }
+  }
+
+  function setAgentConnection(connected, label) {
+    agentOnline = connected;
+    if (connected) {
+      agentConnBadge.textContent = "🟢 Agente conectado";
+      agentConnBadge.className = "badge badge-open";
+      btnSelect.disabled = busy;
+      btnLogin.disabled = busy || !keystoreInput.value;
+    } else {
+      agentConnBadge.textContent = label || "🔴 Agente desconectado";
+      agentConnBadge.className = "badge badge-offline";
+      btnSelect.disabled = true;
+      btnLogin.disabled = true;
+    }
   }
 
   // ---------- Status de autenticação & chave ----------
 
   function renderAuthStatus(st) {
+    const wasOffline = !agentOnline;
+    setAgentConnection(true);
+    if (wasOffline) {
+      showAlert(loginFeedback, "", "");
+    }
+
     if (st.selectedKeystore) {
       keystoreInput.value = st.selectedKeystore;
     }
 
     if (!st.loggedIn) {
-      loginContainer.classList.remove("hidden");
-      workspaceContainer.classList.add("hidden");
-      summaryBar.classList.add("hidden");
-      headerUserName.classList.add("hidden");
-      headerKeyBadge.classList.add("hidden");
-      btnHeaderLogout.classList.add("hidden");
-      btnLogin.disabled = busy || !st.selectedKeystore;
-
-      wasLoggedIn = false;
-      treeData = null;
-      selectedDocId = null;
-      selectedDocDetail = null;
-      renderDocumentDetail(null);
-      expandedInitialized = false;
+      resetToLoginScreen();
       return;
     }
 
@@ -206,10 +240,16 @@
       renderAuthStatus(st);
     } catch (e) {
       if (e.status === 401) {
-        showAlert(
-          loginFeedback,
+        setAgentConnection(false, "🔴 Sessão encerrada");
+        resetToLoginScreen(
           "error",
-          "Sessão local não autorizada. Abra a página pelo link gerado pelo agente."
+          "Sessão com o agente encerrada ou reiniciada. Reabra a página pelo ícone na bandeja do sistema."
+        );
+      } else {
+        setAgentConnection(false, "🔴 Agente desconectado");
+        resetToLoginScreen(
+          "error",
+          "Agente local desconectado ou encerrado. Inicie o Assinador Digital e abra a página pela bandeja do sistema."
         );
       }
     }

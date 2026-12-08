@@ -344,6 +344,11 @@ h3 {
   color: var(--lock-fg);
 }
 
+.badge-offline {
+  background: var(--err-bg);
+  color: var(--err-fg);
+}
+
 /* Barra de ferramentas da tela principal */
 .toolbar {
   display: flex;
