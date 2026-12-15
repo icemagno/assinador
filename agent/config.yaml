@@ -1,0 +1,5 @@
+# Configuração do Agente Local — Assinador Digital
+server:
+  scheme: "http"
+  host: "127.0.0.1"
+  port: 8080

@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"time"
-
-	"assinador/agent/internal/keys"
 )
 
 type DocumentStatus string
@@ -105,10 +103,8 @@ type TreeResponse struct {
 	Folders       []TreeFolder `json:"folders"`
 }
 
-// Repository abstrai a origem dos documentos/fluxos (armazenamento em memória com exemplos
-// agora; cliente HTTPS do servidor Spring Boot na próxima etapa).
+// Repository abstrai a comunicação com o backend para gestão de usuários, árvore e documentos.
 type Repository interface {
-	SyncCurrentUser(id keys.Identity) User
 	ListUsers(ctx context.Context) ([]User, error)
 	Tree(ctx context.Context) (TreeResponse, error)
 	GetDocument(ctx context.Context, docID string) (DocumentDetail, error)

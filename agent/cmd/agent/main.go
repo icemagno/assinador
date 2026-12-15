@@ -15,23 +15,36 @@ import (
 	"time"
 
 	"assinador/agent/internal/auth"
+	"assinador/agent/internal/config"
 	"assinador/agent/internal/dialogs"
 	"assinador/agent/internal/httpserver"
 	"assinador/agent/internal/keys"
 	"assinador/agent/internal/keys/pkcs12"
 	"assinador/agent/internal/keys/session"
 	"assinador/agent/internal/logbuf"
+	"assinador/agent/internal/serverapi"
 	"assinador/agent/internal/tray"
-	"assinador/agent/internal/workspace"
 )
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:47801", "Endereço loopback para o servidor HTTP local (apenas 127.0.0.1 ou ::1)")
 	ttl := flag.Duration("ttl", session.DefaultTTL, "Tempo máximo que o keystore permanece aberto sem uso")
 	openBrowser := flag.Bool("open", true, "Abrir automaticamente o navegador na inicialização")
+	configPath := flag.String("config", "", "Caminho para o arquivo config.yaml (padrão: ./config.yaml)")
 	flag.Parse()
 
 	log := logbuf.New(logbuf.DefaultCapacity, nil)
+
+	cfg, loadedConfigPath, err := config.Load(*configPath)
+	if err != nil {
+		dialogs.ShowError("Assinador Digital — Erro no config.yaml", err.Error())
+		os.Exit(1)
+	}
+	if loadedConfigPath != "" {
+		log.Infof("config", "Configuração carregada de %s — backend: %s", loadedConfigPath, cfg.Server.BaseURL())
+	} else {
+		log.Warnf("config", "config.yaml não encontrado; usando backend padrão: %s", cfg.Server.BaseURL())
+	}
 
 	if err := httpserver.ValidateLoopbackAddr(*addr); err != nil {
 		dialogs.ShowError("Assinador Digital — Erro de configuração", err.Error())
@@ -57,10 +70,10 @@ func main() {
 		log.Infof("session", "Tempo limite (%s) atingido: keystore fechado automaticamente para %s (usuário continua logado).", *ttl, id.FullName)
 	}))
 
-	authSvc := auth.NewService(registry, sessMgr, dlg, log)
-	repo := workspace.NewMemoryRepository()
+	backendClient := serverapi.NewClient(cfg.Server.BaseURL(), log)
+	authSvc := auth.NewService(registry, sessMgr, dlg, backendClient, log)
 
-	srv, err := httpserver.New(tcpAddr.Port, authSvc, repo, log)
+	srv, err := httpserver.New(tcpAddr.Port, authSvc, backendClient, log)
 	if err != nil {
 		_ = listener.Close()
 		dialogs.ShowError("Assinador Digital — Erro interno", err.Error())

@@ -12,6 +12,7 @@ import (
 	"assinador/agent/internal/keys"
 	"assinador/agent/internal/keys/session"
 	"assinador/agent/internal/logbuf"
+	"assinador/agent/internal/serverapi"
 )
 
 const (
@@ -24,20 +25,22 @@ var (
 	ErrTooManyPINAttempts = errors.New("número máximo de tentativas de senha excedido")
 )
 
-// Service orquestra a seleção do keystore e o login com comprovação criptográfica
-// da posse da chave privada.
+// Service orquestra a seleção do keystore, o login com comprovação criptográfica
+// local e no servidor backend, e o uso da chave privada dentro da tolerância de 1 minuto.
 type Service struct {
 	registry *keys.Registry
 	sessions *session.Manager
 	dialogs  *dialogs.Native
+	backend  *serverapi.Client
 	log      *logbuf.Ring
 }
 
-func NewService(registry *keys.Registry, sessions *session.Manager, dlg *dialogs.Native, log *logbuf.Ring) *Service {
+func NewService(registry *keys.Registry, sessions *session.Manager, dlg *dialogs.Native, backend *serverapi.Client, log *logbuf.Ring) *Service {
 	return &Service{
 		registry: registry,
 		sessions: sessions,
 		dialogs:  dlg,
+		backend:  backend,
 		log:      log,
 	}
 }
@@ -115,6 +118,15 @@ func (s *Service) Login(ctx context.Context) (session.Status, error) {
 		return session.Status{}, keys.ErrCertificateExpired
 	}
 
+	// Envia certificado, cadeia, chave pública e assinatura do desafio ao servidor backend.
+	if s.backend != nil {
+		if _, err := s.backend.Authenticate(ctx, sess); err != nil {
+			_ = sess.Close()
+			s.log.Errorf("auth", "Falha na autenticação junto ao backend (%s): %v", s.backend.BaseURL(), err)
+			return session.Status{}, err
+		}
+	}
+
 	id := s.sessions.Login(sess, src)
 
 	if id.MaskedCPF != "" {
@@ -128,8 +140,11 @@ func (s *Service) Login(ctx context.Context) (session.Status, error) {
 	return s.sessions.Status(), nil
 }
 
-// Logout fecha o keystore e encerra a sessão do usuário.
+// Logout notifica o servidor, fecha o keystore e encerra a sessão do usuário.
 func (s *Service) Logout() {
+	if s.backend != nil {
+		s.backend.Logout(context.Background())
+	}
 	prev := s.sessions.Logout()
 	if prev != nil {
 		s.log.Infof("auth", "Logout efetuado para %s; keystore fechado.", prev.FullName)

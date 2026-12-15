@@ -23,6 +23,7 @@ import (
 	"assinador/agent/internal/keys"
 	"assinador/agent/internal/keys/session"
 	"assinador/agent/internal/logbuf"
+	"assinador/agent/internal/serverapi"
 	"assinador/agent/internal/ui"
 	"assinador/agent/internal/workspace"
 )
@@ -255,9 +256,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeDomainError(w, err)
 		return
-	}
-	if s.repo != nil && st.User != nil {
-		s.repo.SyncCurrentUser(*st.User)
 	}
 	writeJSON(w, http.StatusOK, st)
 }
@@ -536,6 +534,16 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeDomainError(w http.ResponseWriter, err error) {
+	var srvErr *serverapi.ServerError
+	if errors.As(err, &srvErr) {
+		status := srvErr.StatusCode
+		if status < 400 || status > 599 {
+			status = http.StatusBadGateway
+		}
+		writeJSONError(w, status, srvErr.Message)
+		return
+	}
+
 	switch {
 	case errors.Is(err, auth.ErrNoKeystoreSelected),
 		errors.Is(err, workspace.ErrInvalidPDF),

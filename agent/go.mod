@@ -6,6 +6,7 @@ require (
 	fyne.io/systray v1.12.2
 	github.com/ncruces/zenity v0.10.15
 	golang.org/x/sys v0.47.0
+	gopkg.in/yaml.v3 v3.0.1
 	software.sslmate.com/src/go-pkcs12 v0.8.0
 )
 
