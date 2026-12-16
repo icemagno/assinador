@@ -7,6 +7,8 @@
   const summaryBar = document.getElementById("summary-bar");
   const workspaceGrid = document.getElementById("workspace-grid");
   const agentConnBadge = document.getElementById("agent-conn-badge");
+  const backendConnBadge = document.getElementById("backend-conn-badge");
+  const signerRuleHint = document.getElementById("signer-rule-hint");
   const headerUserName = document.getElementById("header-user-name");
   const headerKeyBadge = document.getElementById("header-key-badge");
   const btnHeaderLogout = document.getElementById("btn-header-logout");
@@ -69,6 +71,19 @@
   let busy = false;
   let agentOnline = true;
   let wasLoggedIn = false;
+
+  // Origem da chave: "pkcs12" (arquivo) ou "pkcs11" (token USB). O agente guarda a seleção;
+  // aqui só se escolhe qual aba está visível. O login é o mesmo para as duas.
+  const providerTabs = document.querySelectorAll(".provider-tab");
+  const tabToken = document.querySelector('.provider-tab[data-provider="pkcs11"]');
+  const tokenTag = document.getElementById("token-tag");
+  const keystoreLabel = document.getElementById("keystore-label");
+  let loginMode = "pkcs12";
+  let selectedLabel = "";
+  let selectedProviderType = "";
+  let presentTokens = [];
+  let knownTokenIds = null; // null = ainda não consultou
+  let tokenPollBusy = false;
   let treeData = null;
   let expandedFolders = new Set();
   let expandedInitialized = false;
@@ -202,9 +217,9 @@
       showAlert(loginFeedback, "", "");
     }
 
-    if (st.selectedKeystore) {
-      keystoreInput.value = st.selectedKeystore;
-    }
+    selectedLabel = st.selectedKeystore || "";
+    selectedProviderType = st.providerType || "";
+    syncKeystoreField();
 
     if (!st.loggedIn) {
       resetToLoginScreen();
@@ -589,7 +604,7 @@
     showAlert(
       workspaceFeedback,
       "info",
-      "Aguardando confirmação (ou senha, caso o prazo de 1 minuto tenha expirado) na janela nativa do agente para assinar " + title + "..."
+      "Confirme na janela nativa do agente a assinatura de " + title + " e a declaração de que leu o documento (a senha será pedida em seguida se o prazo de 1 minuto tiver expirado)..."
     );
     try {
       const updated = await api("POST", "/local/api/documents/" + encodeURIComponent(docId) + "/sign");
@@ -598,12 +613,35 @@
           ? "Documento " + updated.title + " assinado e CONCLUÍDO! Posse devolvida a " + updated.holderName + "."
           : "Documento " + updated.title + " assinado e enviado automaticamente para " + updated.holderName + ".";
       showAlert(workspaceFeedback, "ok", msg);
-      selectedDocId = updated.id;
+      selectedDocId = null;
       await refreshStatus();
       await loadTree();
+      await showNextInMyPossession(updated.id);
     } catch (e) {
       showAlert(workspaceFeedback, "error", e.message);
       await refreshStatus();
+    }
+  }
+
+  // Depois de assinar: mostra no painel o próximo documento na posse do usuário
+  // (primeiro os que aguardam a assinatura dele, depois os demais, na ordem da pasta).
+  // Se não houver outro, mostra o próprio documento assinado, se ainda estiver com ele.
+  async function showNextInMyPossession(signedId) {
+    const mine = (treeData && treeData.folders || []).find((f) => f.user.isSelf);
+    const docs = mine ? mine.documents : [];
+    const others = docs.filter((d) => d.id !== signedId);
+    const next =
+      others.find((d) => d.canSign) ||
+      others[0] ||
+      docs.find((d) => d.id === signedId);
+    if (next) {
+      if (mine) expandedFolders.add(mine.user.id);
+      await selectDocument(next.id);
+    } else {
+      selectedDocId = null;
+      selectedDocDetail = null;
+      renderTree();
+      renderDocumentDetail(null);
     }
   }
 
@@ -640,6 +678,10 @@
       return;
     }
 
+    // Quem carrega já entra em 1º na ordem de assinatura; se não for assinar, tira o nome.
+    const self = allUsers.find((u) => u.isSelf);
+    if (self) chosenSignerIds = [self.id];
+
     renderSignerPicker();
     uploadModal.classList.remove("hidden");
   }
@@ -663,11 +705,12 @@
   }
 
   function updateUploadButton() {
-    btnSubmitUpload.disabled = !chosenFile || chosenSignerIds.length === 0;
-    const pages = Math.max(1, Math.ceil(chosenSignerIds.length / 20));
-    const cap = pages * 20;
-    signerSlotInfo.textContent =
-      "(" + chosenSignerIds.length + " selecionado(s) · página reservada: " + cap + " slots)";
+    // Sem fluxo não há processo: precisa de ao menos uma pessoa além de quem carrega.
+    const selfIds = allUsers.filter((u) => u.isSelf).map((u) => u.id);
+    const hasOthers = chosenSignerIds.some((id) => !selfIds.includes(id));
+    btnSubmitUpload.disabled = !chosenFile || !hasOthers || chosenSignerIds.length > 20;
+    signerSlotInfo.textContent = "(" + chosenSignerIds.length + " selecionado(s) · máx. 20)";
+    signerRuleHint.classList.toggle("hint-error", !hasOthers);
   }
 
   function renderSignerPicker() {
@@ -765,10 +808,19 @@
 
   btnSelect.addEventListener("click", async () => {
     setBusy(true);
-    showAlert(loginFeedback, "info", "Aguardando seleção do arquivo de keystore na janela do sistema...");
+    const mode = loginMode;
+    showAlert(
+      loginFeedback,
+      "info",
+      mode === "windows"
+        ? "Escolha o certificado na janela do Windows..."
+        : "Aguardando seleção do arquivo de keystore na janela do sistema..."
+    );
     try {
-      const res = await api("POST", "/local/api/keystore/select");
-      keystoreInput.value = res.label || "";
+      const res = await api("POST", "/local/api/keystore/select?provider=" + encodeURIComponent(mode));
+      selectedLabel = res.label || "";
+      selectedProviderType = mode;
+      syncKeystoreField();
       showAlert(loginFeedback, "ok", "Keystore selecionado: " + res.label);
       await refreshStatus();
     } catch (e) {
@@ -778,9 +830,97 @@
     }
   });
 
-  btnLogin.addEventListener("click", async () => {
+  // ---------- Origem da chave: arquivo PKCS#12 ou token USB ----------
+
+  function syncKeystoreField() {
+    let value = selectedProviderType === loginMode ? selectedLabel : "";
+    if (loginMode === "pkcs11" && !presentTokens.some((t) => t.label === value)) {
+      value = "";
+    }
+    keystoreInput.value = value;
+    btnLogin.disabled = busy || !agentOnline || !value;
+  }
+
+  function setLoginMode(mode) {
+    loginMode = mode;
+    providerTabs.forEach((t) => t.classList.toggle("active", t.dataset.provider === mode));
+    btnSelect.classList.toggle("hidden", mode === "pkcs11");
+    btnSelect.title = mode === "windows" ? "Escolher certificado instalado no Windows" : "Selecionar keystore PKCS#12 (.p12 / .pfx)";
+    keystoreLabel.textContent = {
+      pkcs11: "Token USB detectado",
+      windows: "Certificado do Windows escolhido",
+    }[mode] || "Keystore / Chaveiro selecionado";
+    keystoreInput.placeholder = {
+      pkcs11: "Insira o token USB no computador...",
+      windows: "Nenhum certificado escolhido...",
+    }[mode] || "Nenhum keystore selecionado...";
+    syncKeystoreField();
+  }
+
+  providerTabs.forEach((tab) =>
+    tab.addEventListener("click", () => {
+      if (!tab.disabled) setLoginMode(tab.dataset.provider);
+    })
+  );
+
+  async function selectToken(token, autoLogin) {
+    await api("POST", "/local/api/tokens/" + encodeURIComponent(token.id) + "/select");
+    selectedLabel = token.label;
+    selectedProviderType = "pkcs11";
+    setLoginMode("pkcs11");
+    if (autoLogin) {
+      await doLogin();
+    } else {
+      showAlert(loginFeedback, "info", "Token detectado. Clique em Entrar para digitar o PIN.");
+    }
+  }
+
+  // Detecta inserção e remoção do token a cada 2 s, só na tela de login.
+  async function pollTokens() {
+    if (tokenPollBusy || !agentOnline || wasLoggedIn) return;
+    tokenPollBusy = true;
+    try {
+      const scan = await api("GET", "/local/api/tokens");
+      tabToken.disabled = !scan.available;
+      tabToken.title = scan.available ? "Token criptográfico USB / smartcard" :
+        "Nenhum programa de token (PKCS#11) instalado neste computador";
+      presentTokens = scan.tokens || [];
+      tokenTag.textContent = !scan.available ? "Indisponível" : presentTokens.length ? "Conectado" : "Aguardando";
+      tokenTag.className = presentTokens.length ? "badge badge-open" : "tag-soon";
+
+      const ids = presentTokens.map((t) => t.id);
+      const firstScan = knownTokenIds === null;
+      const inserted = firstScan ? [] : presentTokens.filter((t) => !knownTokenIds.includes(t.id));
+      const removed = firstScan ? [] : knownTokenIds.filter((id) => !ids.includes(id));
+      knownTokenIds = ids;
+      syncKeystoreField();
+
+      if (busy || wasLoggedIn) return;
+      if (removed.length && loginMode === "pkcs11" && !inserted.length) {
+        showAlert(loginFeedback, "info", "Token removido. Insira o token para entrar.");
+      }
+      if (inserted.length) {
+        await selectToken(inserted[0], true); // inseriu agora: já pede o PIN
+      } else if (firstScan && presentTokens.length) {
+        await selectToken(presentTokens[0], false); // já estava conectado ao abrir a página
+      }
+    } catch (e) {
+      // agente fora do ar: refreshStatus já sinaliza
+    } finally {
+      tokenPollBusy = false;
+    }
+  }
+
+  async function doLogin() {
     setBusy(true);
-    showAlert(loginFeedback, "info", "Digite a senha (PIN) do certificado na janela nativa aberta pelo agente...");
+    showAlert(
+      loginFeedback,
+      "info",
+      {
+        pkcs11: "Digite o PIN do token na janela aberta pelo agente...",
+        windows: "Aguarde. Se o certificado tiver PIN, a janela do Windows ou do fabricante vai pedi-lo.",
+      }[selectedProviderType] || "Digite a senha (PIN) do certificado na janela nativa aberta pelo agente..."
+    );
     try {
       const res = await api("POST", "/local/api/login");
       showAlert(loginFeedback, "", "");
@@ -789,8 +929,11 @@
       showAlert(loginFeedback, "error", e.message);
     } finally {
       setBusy(false);
+      syncKeystoreField();
     }
-  });
+  }
+
+  btnLogin.addEventListener("click", doLogin);
 
   btnHeaderLogout.addEventListener("click", async () => {
     setBusy(true);
@@ -905,9 +1048,9 @@
   });
 
   btnSubmitUpload.addEventListener("click", async () => {
-    if (!chosenFile || chosenSignerIds.length === 0) return;
+    if (!chosenFile) return;
     btnSubmitUpload.disabled = true;
-    showAlert(uploadFeedback, "info", "Enviando PDF e iniciando fluxo...");
+    showAlert(uploadFeedback, "info", "Carregando PDF...");
     try {
       const fd = new FormData();
       fd.append("file", chosenFile);
@@ -917,7 +1060,9 @@
       showAlert(
         workspaceFeedback,
         "ok",
-        "Documento " + created.title + " criado (" + created.id + ") e enviado para " + created.holderName + "."
+        created.holderId === created.senderId
+          ? "Documento " + created.title + " carregado. Está na sua pasta para você assinar; depois segue o fluxo."
+          : "Documento " + created.title + " carregado e enviado para " + created.holderName + "."
       );
       expandedFolders.add(created.holderId);
       selectedDocId = created.id;
@@ -930,4 +1075,41 @@
 
   refreshStatus();
   setInterval(refreshStatus, 1000);
+  pollTokens();
+  setInterval(pollTokens, 2000);
+
+  // Situação do servidor (o agente consulta /actuator/health) a cada 5 s.
+  async function refreshBackend() {
+    if (!agentOnline) {
+      backendConnBadge.textContent = "⚪ Servidor: desconhecido";
+      backendConnBadge.className = "badge badge-offline";
+      backendConnBadge.title = "Sem conexão com o agente local";
+      return;
+    }
+    try {
+      const h = await api("GET", "/local/api/backend");
+      const view = {
+        online: ["🟢 Servidor conectado", "badge badge-open"],
+        degradado: ["🟠 Servidor com problema", "badge badge-locked"],
+      }[h.state] || ["🔴 Servidor fora do ar", "badge badge-offline"];
+      backendConnBadge.textContent = view[0];
+      backendConnBadge.className = view[1];
+      backendConnBadge.title = "Servidor do Assinador: " + (h.url || "");
+    } catch (e) {
+      // agente fora: refreshStatus já sinaliza
+    }
+  }
+  refreshBackend();
+  setInterval(refreshBackend, 5000);
+  api("GET", "/local/api/providers")
+    .then((res) => {
+      for (const p of res.providers || []) {
+        const tab = document.querySelector('.provider-tab[data-provider="' + p.type + '"]');
+        if (tab && p.type === "windows" && !p.available) {
+          tab.disabled = true;
+          tab.title = "Disponível somente no Windows";
+        }
+      }
+    })
+    .catch(() => {});
 })();

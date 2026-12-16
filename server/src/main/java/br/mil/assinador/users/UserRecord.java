@@ -1,10 +1,11 @@
 package br.mil.assinador.users;
 
-public record UserRecord(
-        String id,
-        String fullName,
-        String cpf,
-        String maskedCpf,
-        String issuerCn,
-        String certFingerprint
-) {}
+import br.mil.assinador.auth.CertificateInspector;
+import java.util.UUID;
+
+public record UserRecord(UUID id, String fullName, String cpf) {
+
+    public String maskedCpf() {
+        return CertificateInspector.maskCpf(cpf);
+    }
+}

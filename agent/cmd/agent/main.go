@@ -19,7 +19,9 @@ import (
 	"assinador/agent/internal/dialogs"
 	"assinador/agent/internal/httpserver"
 	"assinador/agent/internal/keys"
+	"assinador/agent/internal/keys/pkcs11"
 	"assinador/agent/internal/keys/pkcs12"
+	"assinador/agent/internal/keys/winstore"
 	"assinador/agent/internal/keys/session"
 	"assinador/agent/internal/logbuf"
 	"assinador/agent/internal/serverapi"
@@ -65,6 +67,8 @@ func main() {
 
 	registry := keys.NewRegistry()
 	registry.Register(pkcs12.New(dlg.SelectKeystoreFile))
+	registry.Register(pkcs11.New(append(cfg.Token.Libraries, pkcs11.DefaultLibraries()...)))
+	registry.Register(winstore.New(dlg.Foreground))
 
 	sessMgr := session.NewManager(*ttl, session.WithOnAutoLock(func(id keys.Identity) {
 		log.Infof("session", "Tempo limite (%s) atingido: keystore fechado automaticamente para %s (usuário continua logado).", *ttl, id.FullName)

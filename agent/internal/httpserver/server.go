@@ -1,9 +1,9 @@
 package httpserver
 
 import (
+	"context"
 	"crypto"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/x509"
 	"encoding/hex"
@@ -24,6 +24,7 @@ import (
 	"assinador/agent/internal/keys/session"
 	"assinador/agent/internal/logbuf"
 	"assinador/agent/internal/serverapi"
+	"assinador/agent/internal/signing"
 	"assinador/agent/internal/ui"
 	"assinador/agent/internal/workspace"
 )
@@ -110,6 +111,9 @@ func New(actualPort int, authSvc *auth.Service, repo workspace.Repository, log *
 	mux.Handle("GET /local/api/providers", s.requireSession(http.HandlerFunc(s.handleProviders)))
 	mux.Handle("GET /local/api/status", s.requireSession(http.HandlerFunc(s.handleStatus)))
 	mux.Handle("POST /local/api/keystore/select", s.requireSession(http.HandlerFunc(s.handleSelectKeystore)))
+	mux.Handle("GET /local/api/backend", s.requireSession(http.HandlerFunc(s.handleBackend)))
+	mux.Handle("GET /local/api/tokens", s.requireSession(http.HandlerFunc(s.handleTokens)))
+	mux.Handle("POST /local/api/tokens/{id}/select", s.requireSession(http.HandlerFunc(s.handleSelectToken)))
 	mux.Handle("POST /local/api/login", s.requireSession(http.HandlerFunc(s.handleLogin)))
 	mux.Handle("POST /local/api/logout", s.requireSession(http.HandlerFunc(s.handleLogout)))
 	mux.Handle("GET /local/api/log/stream", s.requireSession(http.HandlerFunc(s.handleLogStream)))
@@ -243,7 +247,31 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleSelectKeystore(w http.ResponseWriter, r *http.Request) {
-	src, err := s.auth.SelectKeystore(r.Context(), keys.ProviderPKCS12)
+	src, err := s.auth.SelectKeystore(r.Context(), keys.ProviderType(r.URL.Query().Get("provider")))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, src)
+}
+
+func (s *Server) handleBackend(w http.ResponseWriter, r *http.Request) {
+	hc, ok := s.repo.(interface {
+		Health(ctx context.Context) serverapi.BackendHealth
+	})
+	if !ok {
+		writeJSON(w, http.StatusOK, serverapi.BackendHealth{State: "offline"})
+		return
+	}
+	writeJSON(w, http.StatusOK, hc.Health(r.Context()))
+}
+
+func (s *Server) handleTokens(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.auth.DetectTokens(r.Context()))
+}
+
+func (s *Server) handleSelectToken(w http.ResponseWriter, r *http.Request) {
+	src, err := s.auth.SelectToken(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -313,7 +341,10 @@ func (s *Server) handleCreateDocument(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var signerIDs []string
-	rawSigners := r.FormValue("signers")
+	rawSigners := strings.TrimSpace(r.FormValue("signers"))
+	if rawSigners == "" {
+		rawSigners = "[]" // sem signatários: o documento fica com quem carregou
+	}
 	if err := json.Unmarshal([]byte(rawSigners), &signerIDs); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "Lista de signatários inválida.")
 		return
@@ -368,29 +399,39 @@ func (s *Server) handleSignDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, pdfBytes, err := s.repo.GetDocumentContent(r.Context(), id)
+	// Documento atual (base): o PDF preparado pelo servidor precisa começar exatamente com ele.
+	_, base, err := s.repo.GetDocumentContent(r.Context(), id)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	digest := sha256.Sum256(pdfBytes)
 
-	var sigBytes []byte
-	var certFP string
+	var cms []byte
+	var prep workspace.PreparedSignature
 
-	reason := fmt.Sprintf("Assinar digitalmente o documento:\n%s (%s — etapa %d de %d)",
-		doc.Title, doc.ID, doc.CurrentStep, doc.TotalSteps)
+	confirmMsg := fmt.Sprintf("Documento: %s\nID: %s — etapa %d de %d\n\n%s",
+		doc.Title, doc.ID, doc.CurrentStep, doc.TotalSteps, auth.ReadDeclaration)
+	pinReason := fmt.Sprintf("Assinar %s", doc.Title)
 
-	_, err = s.auth.UsePrivateKey(r.Context(), reason, func(cert *x509.Certificate, signer crypto.Signer) error {
-		sig, signErr := signer.Sign(rand.Reader, digest[:], crypto.SHA256)
-		if signErr != nil {
-			return signErr
-		}
+	// Depois do "Sim" (e do PIN, se a chave estava fechada): prepare → conferência → CMS.
+	_, err = s.auth.UsePrivateKey(r.Context(), confirmMsg, pinReason, func(cert *x509.Certificate, chain []*x509.Certificate, signer crypto.Signer) error {
 		if err := keys.VerifyPrivateKeyPossession(cert, signer); err != nil {
 			return err
 		}
-		sigBytes = sig
-		certFP = keys.ExtractIdentity(cert).FingerprintSHA256
+		p, perr := s.repo.PrepareSignature(r.Context(), id, keys.ExtractIdentity(cert).FingerprintSHA256)
+		if perr != nil {
+			return perr
+		}
+		content, verr := signing.VerifyPrepared(base, p.BaseSHA256, p.PreparedPDF)
+		if verr != nil {
+			s.log.Errorf("sign", "PDF preparado recusado: %v", verr)
+			return verr
+		}
+		c, cerr := signing.BuildCMS(content, cert, chain, signer)
+		if cerr != nil {
+			return cerr
+		}
+		prep, cms = p, c
 		return nil
 	})
 	if err != nil {
@@ -398,7 +439,7 @@ func (s *Server) handleSignDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated, err := s.repo.SignDocument(r.Context(), id, certFP, sigBytes)
+	updated, err := s.repo.FinalizeSignature(r.Context(), id, prep.LeaseID, cms)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -556,8 +597,12 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, workspace.ErrInvalidState),
 		errors.Is(err, workspace.ErrNoSlotsAvailable),
-		errors.Is(err, keys.ErrDialogCanceled):
+		errors.Is(err, signing.ErrPreparedMismatch),
+		errors.Is(err, keys.ErrDialogCanceled),
+		errors.Is(err, keys.ErrTokenRemoved):
 		writeJSONError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, keys.ErrPINLocked):
+		writeJSONError(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, keys.ErrInvalidPIN),
 		errors.Is(err, auth.ErrTooManyPINAttempts),
 		errors.Is(err, session.ErrCertificateMismatch),
@@ -566,7 +611,8 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusUnauthorized, err.Error())
 	case errors.Is(err, keys.ErrCertificateExpired),
 		errors.Is(err, keys.ErrInvalidKeystore),
-		errors.Is(err, keys.ErrUnsupportedKeyType):
+		errors.Is(err, keys.ErrUnsupportedKeyType),
+		errors.Is(err, keys.ErrNoTokenKey):
 		writeJSONError(w, http.StatusUnprocessableEntity, err.Error())
 	case errors.Is(err, keys.ErrNotImplemented):
 		writeJSONError(w, http.StatusNotImplemented, err.Error())

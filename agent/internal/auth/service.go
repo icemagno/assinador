@@ -15,6 +15,13 @@ import (
 	"assinador/agent/internal/serverapi"
 )
 
+// ReadDeclaration é o termo exibido na janela nativa de toda assinatura de documento.
+// O signatário não é obrigado a abrir o PDF no sistema, mas, ao assinar, declara que o leu.
+const ReadDeclaration = "DECLARAÇÃO DE LEITURA E CONCORDÂNCIA\n\n" +
+	"Ao confirmar esta assinatura, declaro que LI INTEGRALMENTE o documento acima e que " +
+	"concordo com o seu conteúdo. Estou ciente de que esta assinatura digital tem validade " +
+	"jurídica e de que a alegação de não ter lido o documento NÃO será aceita como justificativa."
+
 const (
 	maxPINAttempts = 3
 	dialogTimeout  = 2 * time.Minute
@@ -58,6 +65,9 @@ func (s *Service) SelectKeystore(ctx context.Context, providerType keys.Provider
 	if providerType == "" {
 		providerType = keys.ProviderPKCS12
 	}
+	if providerType == keys.ProviderPKCS11 {
+		return keys.KeySource{}, errors.New("token USB: use a detecção automática")
+	}
 	provider, err := s.registry.Get(providerType)
 	if err != nil {
 		return keys.KeySource{}, err
@@ -86,6 +96,44 @@ func (s *Service) SelectKeystore(ctx context.Context, providerType keys.Provider
 	s.sessions.SelectSource(src)
 	s.log.Infof("auth", "Keystore selecionado (%s): %s", src.Type, src.Label)
 	return src, nil
+}
+
+// TokenScan é o resultado da detecção de tokens USB.
+type TokenScan struct {
+	Available bool             `json:"available"` // há biblioteca PKCS#11 instalada
+	Tokens    []keys.KeySource `json:"tokens"`
+	Error     string           `json:"error,omitempty"`
+}
+
+// DetectTokens lista os tokens USB conectados agora (sem PIN). A interface chama
+// periodicamente para perceber a inserção e a remoção do token.
+func (s *Service) DetectTokens(ctx context.Context) TokenScan {
+	provider, err := s.registry.Get(keys.ProviderPKCS11)
+	if err != nil || !provider.Available() {
+		return TokenScan{Tokens: []keys.KeySource{}}
+	}
+	tokens, err := provider.Discover(ctx)
+	scan := TokenScan{Available: true, Tokens: tokens}
+	if scan.Tokens == nil {
+		scan.Tokens = []keys.KeySource{}
+	}
+	if err != nil {
+		scan.Error = err.Error()
+	}
+	return scan
+}
+
+// SelectToken escolhe o token detectado (pelo id) como origem da chave. Daí em diante
+// o login segue exatamente o mesmo caminho do arquivo PKCS#12.
+func (s *Service) SelectToken(ctx context.Context, id string) (keys.KeySource, error) {
+	for _, t := range s.DetectTokens(ctx).Tokens {
+		if t.ID == id {
+			s.sessions.SelectSource(t)
+			s.log.Infof("auth", "Token selecionado: %s", t.Label)
+			return t, nil
+		}
+	}
+	return keys.KeySource{}, keys.ErrTokenRemoved
 }
 
 // Login solicita o PIN via janela nativa, abre o keystore, valida a posse da chave privada
@@ -151,13 +199,14 @@ func (s *Service) Logout() {
 	}
 }
 
-// UsePrivateKey executa uma operação criptográfica (ex.: assinatura de documento) respeitando
-// a tolerância de 1 minuto com keystore aberto:
-//   - Se o keystore ainda está aberto (< 60 s): solicita apenas confirmação nativa de titularidade,
-//     executa fn com a chave privada e reinicia o contador para 60 s.
+// UsePrivateKey executa uma operação criptográfica (ex.: assinatura de documento):
+//   - Sempre exibe antes a janela nativa de confirmação com confirmMessage (titularidade +
+//     declaração de leitura). Sem o "sim" do usuário, nada é assinado.
+//   - Se o keystore ainda está aberto (< 60 s): executa fn com a chave privada e reinicia o contador.
 //   - Se o keystore expirou (> 60 s): solicita a senha (PIN) novamente na janela nativa SEM logout,
-//     verifica que o certificado é do mesmo usuário logado, executa fn e reinicia o contador para 60 s.
-func (s *Service) UsePrivateKey(ctx context.Context, reason string, fn func(cert *x509.Certificate, signer crypto.Signer) error) (bool, error) {
+//     mostrando pinReason, verifica que o certificado é do mesmo usuário logado, executa fn e
+//     reinicia o contador para 60 s.
+func (s *Service) UsePrivateKey(ctx context.Context, confirmMessage, pinReason string, fn func(cert *x509.Certificate, chain []*x509.Certificate, signer crypto.Signer) error) (bool, error) {
 	st := s.sessions.Status()
 	if !st.LoggedIn || st.User == nil {
 		return false, session.ErrNotLoggedIn
@@ -165,25 +214,24 @@ func (s *Service) UsePrivateKey(ctx context.Context, reason string, fn func(cert
 
 	reauthenticated := false
 
-	if s.sessions.IsKeyOpen() {
-		dctx, cancel := context.WithTimeout(ctx, dialogTimeout)
-		confirmed, err := s.dialogs.ConfirmAction(
-			dctx,
-			"Assinador Digital — Confirmar Assinatura",
-			fmt.Sprintf("Confirmo que sou %s, titular do certificado digital, e desejo prosseguir:\n\n%s", st.User.FullName, reason),
-		)
-		cancel()
-		if err != nil {
-			s.log.Errorf("auth", "Erro na janela de confirmação: %v", err)
-			return false, err
-		}
-		if !confirmed {
-			s.log.Infof("auth", "Assinatura cancelada na confirmação por %s.", st.User.FullName)
-			return false, keys.ErrDialogCanceled
-		}
+	dctx, cancel := context.WithTimeout(ctx, dialogTimeout)
+	confirmed, err := s.dialogs.ConfirmAction(
+		dctx,
+		"Assinador Digital — Confirmar Assinatura",
+		fmt.Sprintf("Eu, %s, titular do certificado digital, desejo assinar:\n\n%s", st.User.FullName, confirmMessage),
+	)
+	cancel()
+	if err != nil {
+		s.log.Errorf("auth", "Erro na janela de confirmação: %v", err)
+		return false, err
 	}
+	if !confirmed {
+		s.log.Infof("auth", "Assinatura cancelada na confirmação por %s.", st.User.FullName)
+		return false, keys.ErrDialogCanceled
+	}
+	s.log.Infof("auth", "Declaração de leitura aceita por %s.", st.User.FullName)
 
-	err := s.sessions.Use(fn)
+	err = s.sessions.Use(fn)
 	if errors.Is(err, session.ErrKeyLocked) {
 		src, ok := s.sessions.SelectedSource()
 		if !ok {
@@ -195,7 +243,7 @@ func (s *Service) UsePrivateKey(ctx context.Context, reason string, fn func(cert
 		}
 
 		s.log.Infof("auth", "Keystore expirado (> 1 min) para %s; solicitando PIN novamente sem logout.", st.User.FullName)
-		sess, oerr := s.openWithPINRetries(ctx, provider, src, reason)
+		sess, oerr := s.openWithPINRetries(ctx, provider, src, pinReason)
 		if oerr != nil {
 			return false, oerr
 		}
@@ -221,10 +269,25 @@ func (s *Service) UsePrivateKey(ctx context.Context, reason string, fn func(cert
 }
 
 func (s *Service) openWithPINRetries(ctx context.Context, provider keys.KeyProvider, src keys.KeySource, reason string) (keys.KeySession, error) {
+	if pm, ok := provider.(keys.PINManager); ok && pm.ManagesPIN() {
+		sess, err := provider.Open(ctx, src, nil)
+		if err != nil {
+			s.log.Errorf("auth", "Erro ao abrir %s: %v", src.Label, err)
+		}
+		return sess, err
+	}
+
 	currentReason := reason
+	warner, _ := provider.(keys.PINWarner)
 	for attempt := 1; attempt <= maxPINAttempts; attempt++ {
+		prompt := currentReason
+		if warner != nil {
+			if w := warner.PINWarning(src); w != "" {
+				prompt = w + "\n\n" + prompt
+			}
+		}
 		dctx, cancel := context.WithTimeout(ctx, dialogTimeout)
-		pin, err := s.dialogs.PromptPIN(dctx, src.Label, currentReason)
+		pin, err := s.dialogs.PromptPIN(dctx, src.Label, prompt)
 		cancel()
 		if err != nil {
 			if errors.Is(err, keys.ErrDialogCanceled) {

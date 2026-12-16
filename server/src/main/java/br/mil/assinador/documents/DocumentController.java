@@ -3,12 +3,15 @@ package br.mil.assinador.documents;
 import br.mil.assinador.auth.TokenService;
 import br.mil.assinador.documents.DocumentDtos.DocumentDetailDto;
 import br.mil.assinador.documents.DocumentDtos.ReinviteRequestDto;
-import br.mil.assinador.documents.DocumentDtos.SignRequestDto;
+import br.mil.assinador.documents.DocumentDtos.FinalizeSignatureRequestDto;
+import br.mil.assinador.documents.DocumentDtos.PrepareSignatureRequestDto;
+import br.mil.assinador.documents.DocumentDtos.PrepareSignatureResponseDto;
 import br.mil.assinador.documents.DocumentDtos.TreeResponseDto;
 import br.mil.assinador.documents.DocumentDtos.UserDto;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import org.springframework.http.ContentDisposition;
@@ -57,9 +60,10 @@ public class DocumentController {
     public ResponseEntity<DocumentDetailDto> createDocument(
             @RequestHeader(value = "Authorization", required = false) String auth,
             @RequestParam("file") MultipartFile file,
-            @RequestParam("signers") String signersJson) throws IOException {
+            @RequestParam(value = "signers", required = false) String signersJson) throws IOException {
         String userId = requireUserId(auth);
-        List<String> signerIds = objectMapper.readValue(signersJson, new TypeReference<>() {});
+        List<String> signerIds = signersJson == null || signersJson.isBlank()
+                ? List.of() : objectMapper.readValue(signersJson, new TypeReference<>() {});
         DocumentDetailDto created = documentService.createDocument(
                 userId, file.getOriginalFilename(), file.getBytes(), signerIds);
         return ResponseEntity.status(HttpStatus.CREATED).body(created);
@@ -85,13 +89,38 @@ public class DocumentController {
         return new ResponseEntity<>(pdf.bytes(), headers, HttpStatus.OK);
     }
 
-    @PostMapping("/documents/{id}/sign")
-    public DocumentDetailDto signDocument(
+    @PostMapping("/documents/{id}/signatures/prepare")
+    public PrepareSignatureResponseDto prepareSignature(
             @RequestHeader(value = "Authorization", required = false) String auth,
             @PathVariable String id,
-            @RequestBody SignRequestDto body) {
+            @RequestBody PrepareSignatureRequestDto body) {
         String userId = requireUserId(auth);
-        return documentService.signDocument(id, userId, body.certFingerprint());
+        DocumentService.PreparedSignature p = documentService.prepareSignature(
+                id, userId, body == null ? null : body.certFingerprint());
+        return new PrepareSignatureResponseDto(p.leaseId(), p.baseVersion(), p.baseSha256(), p.signingTime(),
+                Base64.getEncoder().encodeToString(p.pdf()));
+    }
+
+    @PostMapping("/documents/{id}/signatures/finalize")
+    public DocumentDetailDto finalizeSignature(
+            @RequestHeader(value = "Authorization", required = false) String auth,
+            @PathVariable String id,
+            @RequestBody FinalizeSignatureRequestDto body) {
+        String userId = requireUserId(auth);
+        if (body == null || !Boolean.TRUE.equals(body.readDeclarationAccepted())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "A assinatura exige o aceite da declaração de leitura do documento.");
+        }
+        if (body.leaseId() == null || body.cmsBase64() == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Informe leaseId e cmsBase64.");
+        }
+        byte[] cms;
+        try {
+            cms = Base64.getDecoder().decode(body.cmsBase64());
+        } catch (IllegalArgumentException e) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "cmsBase64 inválido.");
+        }
+        return documentService.finalizeSignature(id, userId, body.leaseId(), cms);
     }
 
     @PostMapping("/documents/{id}/cancel")

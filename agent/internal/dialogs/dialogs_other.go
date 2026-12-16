@@ -89,6 +89,9 @@ func (n *Native) ConfirmAction(ctx context.Context, title, message string) (bool
 }
 
 // ShowError exibe um alerta nativo em erros de inicialização.
+// Foreground executa fn; fora do Windows não há janela a trazer para frente.
+func (n *Native) Foreground(fn func()) { fn() }
+
 func ShowError(title, message string) {
 	_ = zenity.Error(message, zenity.Title(title))
 }

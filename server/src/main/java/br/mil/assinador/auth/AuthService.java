@@ -7,6 +7,8 @@ import br.mil.assinador.auth.CertificateInspector.CertInfo;
 import br.mil.assinador.documents.DocumentDtos.TreeResponseDto;
 import br.mil.assinador.documents.DocumentDtos.UserDto;
 import br.mil.assinador.documents.DocumentService;
+import br.mil.assinador.dev.DemoData;
+import org.springframework.beans.factory.ObjectProvider;
 import br.mil.assinador.users.UserService;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
@@ -34,13 +36,16 @@ public class AuthService {
     private final UserService userService;
     private final DocumentService documentService;
     private final TokenService tokenService;
+    private final ObjectProvider<DemoData> demoData;
 
     public AuthService(CertificateInspector inspector, UserService userService,
-                       DocumentService documentService, TokenService tokenService) {
+                       DocumentService documentService, TokenService tokenService,
+                       ObjectProvider<DemoData> demoData) {
         this.inspector = inspector;
         this.userService = userService;
         this.documentService = documentService;
         this.tokenService = tokenService;
+        this.demoData = demoData;
     }
 
     public ChallengeResponse issueChallenge(String remoteAddr) {
@@ -85,16 +90,18 @@ public class AuthService {
         }
 
         CertInfo info = inspector.inspect(cert);
-        UserService.LookupResult lookup = userService.findOrRegisterFromAgent(info, remoteAddr);
+        UserService.LoginResult login = userService.loginWithCertificate(info, remoteAddr);
+        String userId = login.user().id().toString();
 
-        documentService.ensureExampleTreeSeeded(lookup.user());
-        String token = tokenService.issueToken(lookup.user().id());
-        TreeResponseDto tree = documentService.getTree(lookup.user().id());
+        // Dados fictícios de desenvolvimento (desligados em produção).
+        demoData.ifAvailable(d -> d.ensureDemoDocuments(login.user()));
+        String token = tokenService.issueToken(userId);
+        TreeResponseDto tree = documentService.getTree(userId);
 
         return new LoginResponse(
                 token,
-                lookup.newlyRegistered(),
-                new UserDto(lookup.user().id(), lookup.user().fullName(), true),
+                login.newlyRegistered(),
+                new UserDto(userId, login.user().fullName(), true),
                 tree
         );
     }

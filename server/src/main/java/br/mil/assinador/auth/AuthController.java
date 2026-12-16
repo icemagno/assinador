@@ -39,9 +39,9 @@ public class AuthController {
 
     @PostMapping("/logout")
     public Map<String, Object> logout(@RequestHeader(value = "Authorization", required = false) String authHeader) {
-        String userId = tokenService.verifyAndExtractUserId(authHeader);
+        String userId = tokenService.revoke(authHeader);
         if (userId != null) {
-            log.info("Logout notificado pelo agente local para userId={}.", userId);
+            log.info("Logout: token revogado para userId={}.", userId);
         }
         return Map.of("ok", true);
     }

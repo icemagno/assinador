@@ -69,6 +69,38 @@ func (c *Client) BaseURL() string {
 	return c.baseURL
 }
 
+// BackendHealth resume se o servidor responde.
+type BackendHealth struct {
+	State string `json:"state"` // "online" | "degradado" | "offline"
+	URL   string `json:"url"`
+}
+
+// Health consulta /actuator/health do servidor com prazo curto (não exige login).
+func (c *Client) Health(ctx context.Context) BackendHealth {
+	h := BackendHealth{State: "offline", URL: c.baseURL}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/actuator/health", nil)
+	if err != nil {
+		return h
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return h
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Status string `json:"status"`
+	}
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&body)
+	if resp.StatusCode == http.StatusOK && body.Status == "UP" {
+		h.State = "online"
+	} else {
+		h.State = "degradado" // responde, mas com problema (ex.: banco fora)
+	}
+	return h
+}
+
 // Authenticate executa o desafio-resposta com o backend, enviando certificado X.509,
 // cadeia e chave pública (PEM), recebe o token de acesso e a árvore atual do servidor.
 func (c *Client) Authenticate(ctx context.Context, sess keys.KeySession) (LoginResult, error) {
@@ -256,6 +288,9 @@ func (c *Client) CreateDocument(ctx context.Context, title string, pdfBytes []by
 	if _, err := part.Write(pdfBytes); err != nil {
 		return workspace.DocumentDetail{}, err
 	}
+	if signerIDs == nil {
+		signerIDs = []string{}
+	}
 	signersJSON, err := json.Marshal(signerIDs)
 	if err != nil {
 		return workspace.DocumentDetail{}, err
@@ -292,13 +327,22 @@ func (c *Client) CreateDocument(ctx context.Context, title string, pdfBytes []by
 	return detail, nil
 }
 
-func (c *Client) SignDocument(ctx context.Context, docID string, certFingerprint string, signatureBytes []byte) (workspace.DocumentDetail, error) {
+func (c *Client) PrepareSignature(ctx context.Context, docID string, certFingerprint string) (workspace.PreparedSignature, error) {
+	var resp workspace.PreparedSignature
+	body := map[string]any{"certFingerprint": certFingerprint}
+	err := c.doJSON(ctx, http.MethodPost, "/api/documents/"+url.PathEscape(docID)+"/signatures/prepare", body, &resp, true)
+	return resp, err
+}
+
+// FinalizeSignature só é chamado depois que o usuário aceitou a declaração de leitura na janela nativa.
+func (c *Client) FinalizeSignature(ctx context.Context, docID string, leaseID string, cms []byte) (workspace.DocumentDetail, error) {
 	var resp workspace.DocumentDetail
-	body := map[string]string{
-		"certFingerprint": certFingerprint,
-		"signatureBase64": base64.StdEncoding.EncodeToString(signatureBytes),
+	body := map[string]any{
+		"leaseId":                 leaseID,
+		"cmsBase64":               base64.StdEncoding.EncodeToString(cms),
+		"readDeclarationAccepted": true,
 	}
-	err := c.doJSON(ctx, http.MethodPost, "/api/documents/"+url.PathEscape(docID)+"/sign", body, &resp, true)
+	err := c.doJSON(ctx, http.MethodPost, "/api/documents/"+url.PathEscape(docID)+"/signatures/finalize", body, &resp, true)
 	return resp, err
 }
 

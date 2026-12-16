@@ -11,6 +11,14 @@ import (
 
 type Config struct {
 	Server ServerConfig `yaml:"server"`
+	Token  TokenConfig  `yaml:"token"`
+}
+
+// TokenConfig ajusta a detecção de token USB (PKCS#11).
+type TokenConfig struct {
+	// Libraries: bibliotecas PKCS#11 extras (caminho completo da .dll/.so), testadas antes
+	// das conhecidas pelo agente. Útil para token de outro fabricante.
+	Libraries []string `yaml:"libraries"`
 }
 
 type ServerConfig struct {

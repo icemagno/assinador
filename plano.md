@@ -1,8 +1,8 @@
 # Plano de Projeto — Sistema de Gestão e Assinatura Digital de Documentos PDF
 
-> Versão 1.4 — 08/12/2026
+> Versão 1.5 — 15/12/2026
 > Status: aprovado para início (pendente apenas material da AC-Defesa até a F2)
-> Histórico: v1.0 proposta inicial · v1.1 stack e Docker definidos · v1.2 regras de fluxo, autocadastro ICP-Brasil/AC-Defesa, PIN em janela nativa, página de assinaturas, armazenamento em pasta externa · v1.3 ambiente militar sem leitor de PDF embutido, download livre, reenvio a signatário pulado, alertas de permanência (5/10/15 dias), grade reservada estilo Gov.BR · v1.4 fechamento dos últimos pontos: PAdES B-B com hora do servidor (TSA adiada), política ICP-Brasil avaliada no final, remetente opcional na fila, brasao.png configurável, sem travamento por bloqueio de tela
+> Histórico: v1.0 proposta inicial · v1.1 stack e Docker definidos · v1.2 regras de fluxo, autocadastro ICP-Brasil/AC-Defesa, PIN em janela nativa, página de assinaturas, armazenamento em pasta externa · v1.3 ambiente militar sem leitor de PDF embutido, download livre, reenvio a signatário pulado, alertas de permanência (5/10/15 dias), grade reservada estilo Gov.BR · v1.4 fechamento dos últimos pontos: PAdES B-B com hora do servidor (TSA adiada), política ICP-Brasil avaliada no final, remetente opcional na fila, brasao.png configurável, sem travamento por bloqueio de tela · v1.5 correções técnicas PAdES (hora em `/M`, sem `signing-time`; campos de assinatura vazios criados na v001; decisão AD-RB antecipada para a F4; leitura mínima de PDF no agente), usuários e certificados permanentes, assinatura sem leitura obrigatória com declaração de leitura e concordância, auditoria imutável adiada, UI em HTML/JS puro, Go 1.26, revogação do token no logout · v1.6 (16/12) um arquivo por documento: assinatura acrescentada ao próprio PDF, sem cópias; documento assinado nunca é apagado nem alterado
 
 ---
 
@@ -95,19 +95,19 @@ flowchart LR
 
 | Camada | Tecnologia | Justificativa |
 |---|---|---|
-| Agente Local | **Go 1.23+** | Binário único e estático para Windows e Linux, sem runtime. |
+| Agente Local | **Go 1.26+** | Binário único e estático para Windows e Linux, sem runtime. |
 | - Tray | `fyne.io/systray` | Multiplataforma (Windows, Linux via StatusNotifierItem/AppIndicator). |
 | - Janelas nativas | `github.com/ncruces/zenity` | Seletor de arquivo, **diálogo de senha (PIN)** e confirmação. Usa diálogos Win32 no Windows e zenity/kdialog/qarma no Linux (dependência declarada nos pacotes .deb/.rpm). |
 | - PKCS#12 | `software.sslmate.com/src/go-pkcs12` | Decodifica .p12/.pfx (incluindo AES/PBES2 e legados 3DES/RC2). |
 | - PKCS#11 (futuro) | `github.com/miekg/pkcs11` | Tokens e smartcards. |
 | - CMS/PKCS#7 | `github.com/digitorus/pkcs7` (ou implementação própria sobre `encoding/asn1`) | SignedData destacado com atributos assinados PAdES. |
-| UI | **React + TypeScript + Vite** | Árvore de pastas, acompanhamento e download (sem leitor de PDF embutido); build embutido no agente (`go:embed`). |
+| UI | **HTML + CSS + JavaScript puro** (sem framework nem etapa de build) | Árvore de pastas, acompanhamento e download (sem leitor de PDF embutido); arquivos estáticos embutidos no agente (`go:embed`). |
 | Servidor | **Java 21 (LTS) + Spring Boot 3.x** | Ecossistema mais maduro para PAdES. |
 | - Módulos Spring | Spring Web, Spring Security (JWT), Spring Data JPA, Validation, Actuator | API, autenticação, persistência, health checks. |
 | - Migrações | **Flyway** | Esquema versionado, aplicado na subida. |
 | - PDF/Assinatura | **Apache PDFBox 3** + **Bouncy Castle** (`bcpkix`: CMS, X.509; TSP preparado para futuro) + opcional **EU DSS** para validação | Página de assinaturas, cards visíveis, assinatura incremental, validação PAdES. |
 | Banco | **PostgreSQL 16** | Transações e locks de linha (`SELECT … FOR UPDATE`). |
-| Armazenamento de PDFs | **Sistema de arquivos**: pasta `/app/data` do contêiner `api`, mapeada para uma pasta do host | Persistência fora do Docker; PDFs imutáveis, verificados por SHA-256 guardado no banco. |
+| Armazenamento de PDFs | **Sistema de arquivos**: pasta `/app/data` do contêiner `api`, mapeada para uma pasta do host | Persistência fora do Docker; **um arquivo por documento**, que só recebe acréscimos (assinaturas), verificado por SHA-256 guardado no banco. |
 | Infra | **Docker**, um contêiner por aplicação, orquestrados por Docker Compose | Ver §9.8. |
 
 ---
@@ -122,32 +122,34 @@ flowchart LR
 | RF02 | A tela de login tem um **ícone para selecionar o keystore/chaveiro**. O ícone abre o seletor de arquivo nativo pelo agente. |
 | RF03 | O **PIN é digitado numa janela nativa do agente**, nunca na página web. |
 | RF04 | **Autocadastro no primeiro login:** se o certificado for válido e de cadeia confiável, mas o titular ainda não estiver cadastrado, o sistema cria o usuário. Nome e CPF vêm do certificado; o usuário confirma os dados e informa o e-mail. |
-| RF05 | Renovação de certificado: um certificado novo com o **mesmo CPF** é vinculado automaticamente ao usuário existente (com auditoria). |
-| RF06 | Arquitetura de provedores de chave preparada para **token USB PKCS#11**. A tela de login mostra o botão "Token USB" desabilitado ("em breve"). |
+| RF05 | Renovação de certificado: um certificado novo com o **mesmo CPF** é vinculado automaticamente ao usuário existente (com auditoria). Os certificados antigos **nunca são removidos**: ficam no sistema para validar os documentos já assinados com eles. Novas assinaturas usam o certificado com que o usuário entrou. *(Regras finas de troca de certificado/chave: em aberto, fora da v1.)* |
+| RF06 | **Token USB PKCS#11** (Windows): o agente detecta a inserção do token (consulta a cada 2 s na tela de login) e já pede o PIN na janela nativa. Bibliotecas conhecidas testadas em ordem (SafeSign/G&D `aetpkss1.dll`, SafeNet, IDPrime, Watchdata, Feitian, Athena, OpenSC) e extras em `config.yaml` (`token.libraries`). Token e arquivo PKCS#12 diferem só na origem da chave: login, sessão de 60 s e assinatura são o mesmo código. Linux: futuro. |
+| RF06b | **Certificado instalado no Windows** (o mesmo que o navegador usa): seletor nativo de certificados do Windows; assinatura via CNG/CryptoAPI; PIN, quando houver, pedido pela janela do Windows/fabricante. |
 | RF07 | **Sessão de chave de 60 s** deslizante: o keystore fica aberto por no máximo 1 minuto sem uso, e o prazo reinicia a cada uso da chave privada. Depois disso, a próxima assinatura pede o PIN de novo (janela nativa), **sem logout**. |
-| RF08 | Primeiro acesso = login (abre o keystore e prova a posse da chave). Assinaturas dentro de 60 s pedem só **confirmação** (janela nativa: "Assinar *X* como *Fulano*?"). |
+| RF08 | Primeiro acesso = login (abre o keystore e prova a posse da chave). **Toda assinatura** abre antes a janela nativa de **confirmação com a declaração de leitura** (RF18). Se a chave estiver fechada (> 60 s), o PIN é pedido em seguida. |
 
 ### 4.2 Documentos e fluxo
 
 | ID | Requisito |
 |---|---|
 | RF10 | Upload **somente de PDF**, com validação por extensão, MIME, bytes `%PDF-` e parsing completo. PDFs criptografados, corrompidos, acima do limite ou **já assinados** são rejeitados (§9.4). |
-| RF11 | Seleção de **um conjunto ordenado de signatários** entre os usuários cadastrados, sem repetição no mesmo fluxo. O **remetente pode se incluir** em qualquer posição, mas não é obrigado. |
+| RF11 | Seleção de **um conjunto ordenado de signatários** (até 20) entre os usuários cadastrados, sem repetição. **Obrigatório ao menos um signatário além do remetente** (sem fluxo não há processo). O remetente já aparece em 1º na ordem; pode mudar de posição ou se retirar (quando só encaminha). |
 | RF12 | **Assinatura sequencial**: só o signatário da vez (detentor atual) pode assinar. Duas assinaturas simultâneas são impossíveis por regra de negócio **e** por controle de concorrência (§8). |
 | RF13 | **Signatários não podem recusar** o documento. A única ação disponível para eles é assinar. |
 | RF14 | Depois da assinatura, o documento é **enviado automaticamente** ao próximo do fluxo, que passa a ser o detentor, com registro de data e hora de recebimento. |
 | RF15 | Quando a última assinatura é feita, o documento fica **Concluído** e **volta à posse e ao controle do remetente** (aparece na pasta dele). |
 | RF16 | **Ações do remetente:** **Cancelar**, **Recolher**, **Reenviar**, **Encaminhar ao próximo** (pulando o atual) e **Reenviar a signatário pulado** posteriormente (§7.5). |
+| RF18 | **Declaração de leitura e concordância:** a janela nativa de confirmação de toda assinatura exibe o termo *"Ao confirmar esta assinatura, declaro que LI INTEGRALMENTE o documento acima e que concordo com o seu conteúdo. Estou ciente de que esta assinatura digital tem validade jurídica e de que a alegação de não ter lido o documento NÃO será aceita como justificativa."* O usuário não é obrigado a abrir o PDF, mas não assina sem aceitar o termo. O agente envia `readDeclarationAccepted: true` e o servidor recusa (400) a assinatura sem ele. Na F4, o termo também vai na entrada `/Reason` do dicionário de assinatura, ficando coberto pela própria assinatura PAdES. |
 | RF17 | **Download livre do PDF** por qualquer usuário autenticado (sem leitor embutido) e **relatório de verificação** das assinaturas. |
 
 ### 4.3 Assinatura no PDF
 
 | ID | Requisito |
 |---|---|
-| RF20 | Cada assinatura é **PAdES Baseline B-B (`ETSI.CAdES.detached`)** com certificado X.509 e cadeia, em **atualização incremental**, preservando as anteriores. |
-| RF21 | A data e hora da assinatura usam o **relógio do servidor** (sincronizado via NTP). A arquitetura já deixa espaço em `/Contents` e gancho no `finalize` para futura integração com TSA (PAdES B-T). |
-| RF22 | Na criação do fluxo, o sistema **acrescenta ao fim do PDF uma "Página de Assinaturas"** reservada de antemão com grade compacta estilo Gov.BR (mínimo de **20 slots** por página, ex.: 4 colunas × 5+ linhas), comportando até 20+ assinaturas sem necessidade de novas páginas. |
-| RF23 | Cada assinatura cria seu **card visível** no próximo slot livre (alocação sequencial, sem lacunas quando etapas são puladas), com nome, CPF mascarado, AC emissora, data/hora e **brasão** (carregado de `brasao.png` se existir, ou um quadrado branco como placeholder). |
+| RF20 | Cada assinatura é **PAdES Baseline B-B (`ETSI.CAdES.detached`)** com certificado X.509 e cadeia, em **atualização incremental**, preservando as anteriores. Todas são **assinaturas de aprovação** (nunca de certificação/DocMDP). |
+| RF21 | A data e hora da assinatura usam o **relógio do servidor** (sincronizado via NTP) e vão na entrada **`/M` do dicionário de assinatura**. O atributo CMS `signing-time` **não é usado** (proibido no PAdES baseline, ETSI EN 319 142-1). A arquitetura já deixa espaço em `/Contents` e gancho no `finalize` para futura integração com TSA (PAdES B-T). |
+| RF22 | Na criação do fluxo, o sistema **acrescenta ao fim do PDF uma "Página de Assinaturas"** reservada de antemão com grade compacta estilo Gov.BR (mínimo de **20 slots** por página, ex.: 4 colunas × 5+ linhas), comportando até 20+ assinaturas sem necessidade de novas páginas. **Cada slot já recebe um campo de assinatura vazio** nesse momento (`Sig_01`, `Sig_02`, …). |
+| RF23 | Cada assinatura **preenche o próximo campo vazio** e desenha nele seu **card visível** (alocação sequencial, sem lacunas quando etapas são puladas), com nome, CPF mascarado, AC emissora, data/hora e **brasão** (carregado de `brasao.png` se existir, ou um quadrado branco como placeholder). |
 
 ### 4.4 Interface e agente
 
@@ -169,8 +171,8 @@ flowchart LR
 | RNF04 | Comunicação agente–servidor por HTTPS TLS 1.2+ (preferencialmente 1.3), com pinning opcional do certificado do servidor. |
 | RNF05 | Binários do agente para Windows 10+ (x64) e Linux (x64; arm64 desejável), assinados digitalmente. |
 | RNF06 | Datas guardadas em UTC e exibidas no fuso local (America/Sao_Paulo por padrão). |
-| RNF07 | Trilha de auditoria imutável no servidor (quem, o quê, quando, IP, hash do documento), incluindo todas as ações do remetente. |
-| RNF08 | Arquivos PDF imutáveis depois de gravados, com integridade verificada por SHA-256. Se no futuro houver várias instâncias da API, a pasta de dados precisa ser um armazenamento compartilhado (NFS etc.). |
+| RNF07 | Trilha de auditoria no servidor (quem, o quê, quando, IP, hash do documento), incluindo todas as ações do remetente. *(Imutabilidade garantida — ex.: blockchain/encadeamento por hash — fica para o futuro.)* |
+| RNF08 | **Documento assinado nunca é apagado e o que já está nele nunca é alterado**: cada assinatura só acrescenta bytes ao fim do próprio arquivo (o servidor recusa qualquer gravação que não preserve o conteúdo atual byte a byte). Integridade verificada por SHA-256. Se no futuro houver várias instâncias da API, a pasta de dados precisa ser um armazenamento compartilhado (NFS etc.). |
 | RNF09 | O servidor precisa de **relógio sincronizado via NTP** e acesso aos pontos de distribuição de LCR/OCSP das ACs (ou atualização periódica offline/interna das LCRs, se a rede for isolada). |
 
 ---
@@ -246,7 +248,7 @@ type KeySession interface {
 |---|---|---|
 | **Seletor de keystore** | Clique no ícone 🔑 da tela de login | Diálogo de arquivo do SO filtrando `*.p12; *.pfx`. |
 | **PIN** | Login, ou assinatura com a chave fechada (> 60 s) | Título "Assinador — Certificado digital", nome do keystore, motivo ("Entrar no sistema" / "Assinar *Contrato.pdf*"), campo de senha mascarado, botões OK/Cancelar. |
-| **Confirmação** | Assinatura com a chave ainda aberta (< 60 s) | "Assinar *Contrato.pdf* (etapa 2 de 4) como *FULANO DE TAL*?" com botões Assinar/Cancelar. |
+| **Confirmação** | **Toda assinatura**, antes do PIN (se a chave estiver fechada) | "Eu, *FULANO DE TAL*, titular do certificado digital, desejo assinar: *Contrato.pdf* (etapa 2 de 4)" + **declaração de leitura e concordância** (RF18), com botões Sim/Não. |
 
 Regras:
 - As janelas aparecem **em primeiro plano** e com foco; expiram em 2 min (equivale a Cancelar).
@@ -294,7 +296,7 @@ stateDiagram-v2
 | POST | `/local/api/login` | O agente abre a **janela de PIN**, abre o keystore e faz o desafio-resposta. Responde `OK` ou `REGISTRATION_REQUIRED` (com os dados extraídos do certificado). |
 | POST | `/local/api/register` | `{email, nomeConfirmado}`: conclui o autocadastro. |
 | GET | `/local/api/key/status` | `{open, secondsLeft}`. |
-| POST | `/local/api/logout` | Fecha a chave, invalida o JWT e limpa o estado. |
+| POST | `/local/api/logout` | Fecha a chave, pede ao servidor a revogação do token e limpa o estado. |
 | GET | `/local/api/users` · `/local/api/tree` | Usuários e árvore de pastas (proxy do servidor). |
 | POST | `/local/api/documents` | Upload do PDF + signatários ordenados. |
 | GET | `/local/api/documents/{id}` | Detalhes e linha do tempo do fluxo. |
@@ -371,21 +373,21 @@ sequenceDiagram
 
 ### 7.2 Por que "preparar no servidor, assinar no agente"
 
-1. **Preparar (servidor, PDFBox):** cria em atualização incremental o campo de assinatura **visível** no próximo slot livre (card desenhado como *appearance stream* com a hora do servidor), o dicionário `/ByteRange` e o `/Contents` reservado (cerca de 32 KB — já com folga para futuro carimbo do tempo). Grava a versão preparada e emite um **lease**.
+1. **Preparar (servidor, PDFBox):** em atualização incremental, **preenche o próximo campo de assinatura vazio** (criado na v001) com o dicionário de assinatura (`/M` = hora do servidor), o card visível (*appearance stream*), o `/ByteRange` e o `/Contents` reservado (cerca de 32 KB — já com folga para futuro carimbo do tempo). Grava o PDF preparado em `tmp/` (temporário, só até o finalize) e emite um **lease**.
 2. **Assinar (agente):**
    - baixa o PDF preparado;
-   - **confere** que ele é a versão anterior + incremento;
+   - **confere** que ele é a versão anterior + incremento (compara o prefixo com o SHA-256 da versão base informado pelo servidor e lê o `/ByteRange` do dicionário de assinatura — uma **leitura mínima de PDF**, sem dependência de biblioteca PDF);
    - **calcula ele mesmo** o SHA-256 do ByteRange;
-   - monta o CMS com os atributos assinados PAdES Baseline B-B (`contentType`, `messageDigest`, `signingCertificateV2`, `signingTime` usando a hora informada pelo servidor; e, caso a política ICP-Brasil seja ativada no futuro, `signaturePolicyIdentifier`);
+   - monta o CMS com os atributos assinados PAdES Baseline B-B (`contentType`, `messageDigest`, `signingCertificateV2` e, se a política AD-RB for adotada na F4, `signaturePolicyIdentifier`). **Sem `signing-time`**: a hora fica no `/M`;
    - assina via `session.Manager.Use()`.
 3. **Finalizar (servidor):**
    - valida o CMS;
    - *(gancho previsto para futuro: anexar `signatureTimeStampToken` de uma ACT/TSA);*
    - insere o resultado em `/Contents`;
    - valida o PDF completo;
-   - grava a nova versão e avança o fluxo.
+   - acrescenta a assinatura ao arquivo do documento (troca atômica), registra a nova versão (SHA-256) e avança o fluxo.
 
-O agente continua pequeno e independente de PDF, e funciona igual com o futuro token USB. Todo o trabalho de PDF fica no servidor.
+O agente continua pequeno (só a leitura mínima acima, nenhuma renderização ou edição de PDF) e funciona igual com o futuro token USB. Todo o trabalho de PDF fica no servidor.
 
 ### 7.3 Assinatura de documento
 
@@ -398,17 +400,16 @@ sequenceDiagram
 
     U->>UI: Clica em "Assinar"
     UI->>AG: POST /local/api/documents/{id}/sign
-    alt chave fechada (> 60 s)
+    AG->>U: Janela nativa de confirmação + declaração de leitura
+    U->>AG: Sim (declara que leu e concorda)
+    opt chave fechada (> 60 s)
         AG->>U: Janela nativa de PIN
         U->>AG: PIN
         AG->>AG: Reabre o keystore e confere o fingerprint
-    else chave aberta
-        AG->>U: Janela nativa de confirmação
-        U->>AG: Assinar
     end
     AG->>SV: POST /api/documents/{id}/signatures/prepare
-    SV->>SV: Lock do documento; é o detentor da vez?<br/>Cria lease (2 min) e versão preparada com card no próximo slot
-    SV-->>AG: leaseId, baseVersion, serverTime, PDF preparado
+    SV->>SV: Lock do documento; é o detentor da vez?<br/>Cria lease (2 min) e versão preparada preenchendo o próximo campo vazio
+    SV-->>AG: leaseId, baseVersion, sha256 da base, serverTime, PDF preparado
     AG->>AG: Valida o incremento, calcula o digest e monta o CMS
     AG->>AG: session.Use(sign) → reinicia 60 s
     AG->>SV: POST .../signatures/finalize {leaseId, cms}
@@ -473,6 +474,10 @@ Regras comuns:
 
 ### 9.1 Modelo de dados
 
+> DDL definitivo: [`server/src/main/resources/db/migration/V1__esquema_inicial.sql`](server/src/main/resources/db/migration/V1__esquema_inicial.sql). Em caso de diferença, o DDL prevalece sobre o diagrama abaixo.
+>
+> **Certificados:** histórico 1:N por usuário, nunca sobrescrito nem apagado (trigger bloqueia). Certificado novo com o mesmo CPF = nova linha. Cada etapa assinada aponta para o certificado exato que assinou (`certificate_id`), identificado pelo SHA-256 do DER — o mesmo hash que o `signingCertificateV2` carrega dentro da assinatura PAdES.
+
 ```mermaid
 erDiagram
     USERS ||--o{ USER_CERTIFICATES : possui
@@ -514,6 +519,7 @@ erDiagram
         int capacidade_slots "ex.: 20 ou 24 por página reservada"
         int slots_utilizados
         string sha256_original
+        string caminho_relativo
         timestamptz criado_em
     }
     DOCUMENT_VERSIONS {
@@ -521,7 +527,6 @@ erDiagram
         uuid document_id FK
         int numero
         string tipo "ORIGINAL|COM_PAGINA_ASSINATURAS|ASSINADA"
-        string caminho_relativo
         string sha256
         bigint tamanho
         uuid assinado_por FK
@@ -565,19 +570,16 @@ erDiagram
   ```
   /app/data/
   ├── documents/
-  │   └── 2026/12/<documentId>/
-  │       ├── v000-original.pdf              # exatamente como enviado (evidência)
-  │       ├── v001-pagina-assinaturas.pdf    # original + página(s) de assinaturas (base do fluxo)
-  │       ├── v002-assinado.pdf              # após a 1ª assinatura
-  │       └── ...
-  └── tmp/
-      └── <leaseId>.pdf                      # versões preparadas (removidas ao finalizar ou expirar)
+  │   └── 2026/12/<documentId>.pdf           # UM arquivo por documento; recebe as assinaturas
+  └── tmp/                                   # temporários (preparados do lease, gravações em curso)
   ```
-- **Gravação atômica:** escreve em `tmp/`, faz `fsync` e `rename` para o destino. O arquivo fica somente leitura (0440). **Nenhum arquivo é alterado depois de gravado.**
-- **Integridade:** SHA-256 guardado em `document_versions` e conferido em toda leitura. Divergência gera alerta e auditoria.
+- **Um arquivo por documento, sem cópias.** Cada assinatura PAdES é acrescentada ao fim do próprio PDF (atualização incremental): nada do que já existia muda, e as assinaturas anteriores continuam válidas. O original e cada estado intermediário estão contidos no próprio arquivo (o início dele).
+- **Documento assinado nunca é apagado nem tem conteúdo alterado.** O servidor recusa gravar um conteúdo novo que não comece exatamente com o conteúdo atual.
+- **Gravação atômica:** o PDF com a nova assinatura é escrito em `tmp/` (com `fsync`) e troca o anterior de uma vez; o anterior fica guardado até a transação do banco confirmar e é restaurado se ela falhar. O arquivo fica somente leitura.
+- **Integridade e histórico:** `document_versions` registra o SHA-256 e o tamanho do arquivo após cada passo (original, página de assinaturas, cada assinatura). O SHA-256 da versão atual é conferido em toda leitura; divergência gera alerta.
 - **Acesso:** só pela interface `DocumentStorage` (implementação `FileSystemDocumentStorage`). A API valida os caminhos para impedir path traversal.
 - **Permissões no host:** a pasta pertence ao UID do usuário do contêiner (ex.: 10001), com modo 0750.
-- **Backup:** primeiro `pg_dump` do banco, depois cópia incremental da pasta (rsync/snapshot). Como os arquivos só são acrescentados, essa ordem garante que todo arquivo referenciado pelo dump existe na cópia. Faça testes periódicos de restauração.
+- **Backup:** dump do banco + cópia da pasta de PDFs, fora do expediente. Faça testes periódicos de restauração.
 - Limpeza automática de `tmp/` (leases expirados) por tarefa agendada.
 
 ### 9.3 API do servidor (agente ↔ servidor)
@@ -587,7 +589,7 @@ erDiagram
 | GET | `/api/auth/challenge` | Nonce de uso único (TTL de 60 s). |
 | POST | `/api/auth/login` | Certificado + assinatura → JWT ou `REGISTRATION_REQUIRED`. |
 | POST | `/api/auth/register` | Autocadastro (registrationToken + e-mail + nome). |
-| POST | `/api/auth/refresh` · `/api/auth/logout` | Renovação e encerramento. |
+| POST | `/api/auth/refresh` · `/api/auth/logout` | Renovação e encerramento. O logout **revoga o token**: cada token tem um `jti`, e os revogados ficam numa lista de bloqueio até o vencimento (tabela no PostgreSQL quando houver persistência). |
 | GET | `/api/users` | Usuários cadastrados. |
 | GET | `/api/tree` | Árvore usuários → documentos em posse, com `detentor_desde`. |
 | POST | `/api/documents` | multipart: PDF + `signatarios[]` ordenados. |
@@ -613,7 +615,7 @@ erDiagram
 3. Parsing completo com PDFBox. Rejeita PDFs **corrompidos**, **criptografados/com senha**, com **DocMDP/certificação** que proíba alterações e PDFs **que já contenham assinaturas**. Acrescentar a página de assinaturas invalidaria essas assinaturas.
 4. Limite de tamanho (ex.: 50 MB) e de páginas, configuráveis.
 5. Opcional: ClamAV e alerta de JavaScript embutido.
-6. Grava `v000-original.pdf` + SHA-256 e gera `v001` com a página de assinaturas (§9.5).
+6. Grava o arquivo do documento (versão 0 = original, SHA-256 em `sha256_original`) e acrescenta a ele a página de assinaturas (versão 1, §9.5).
 
 ### 9.5 Página de assinaturas e cards visíveis
 
@@ -624,12 +626,13 @@ erDiagram
    - página do mesmo tamanho da última do documento (A4 se indefinido);
    - **grade compacta estilo Gov.BR** reservada de antemão: **mínimo de 20 slots por página** (ex.: 4 colunas × 5 linhas = 20 cards, ou 3 × 8 = 24 / 4 × 6 = 24 cards em formato compacto estilo carimbo Gov.BR — estimativa operacional de no máximo 15 a 20 assinaturas por documento);
    - cabeçalho: "PÁGINA DE ASSINATURAS", título do documento, ID, **SHA-256 do original**, remetente, data de criação e a nota "Documento assinado digitalmente conforme PAdES; verifique em …";
+   - **um campo de assinatura vazio para cada slot** (`Sig_01` … `Sig_NN`), com widget posicionado no retângulo do slot e sem aparência visível;
    - a capacidade total de slots (`capacidade_slots`) fica registrada no documento.
-   - Isso cria a versão `v001`. Como é anterior à primeira assinatura, **todas** as assinaturas a cobrem.
+   - Isso cria a versão 1 (acrescentada ao arquivo). Como é anterior à primeira assinatura, **todas** as assinaturas a cobrem.
 2. **Alocação dinâmica dos slots:** os slots são preenchidos **em ordem sequencial conforme as assinaturas efetivamente ocorrem** (1ª assinatura ocupa o slot 1, 2ª o slot 2, etc., incrementando `slots_utilizados`). Isso traz dois benefícios diretos:
    - etapas **puladas** não deixam buracos feios na grade;
    - o remetente pode **reenviar o documento a um signatário pulado** (ou adicionar novo signatário no futuro) sem precisar alterar o número de páginas, enquanto `slots_utilizados < capacidade_slots`.
-3. **A cada assinatura**, o `prepare` cria em atualização incremental um **campo de assinatura com widget visível** posicionado no próximo slot livre. O card é um *appearance stream* vetorial compacto (estilo Gov.BR: brasão/placeholder + dados essenciais):
+3. **A cada assinatura**, o `prepare` **preenche, em atualização incremental, o próximo campo vazio** (assinatura + aparência visível). Nenhuma anotação nova é criada na página. O card é um *appearance stream* vetorial compacto (estilo Gov.BR: brasão/placeholder + dados essenciais):
    ```
    ┌───────────────────────────────┐
    │ [brasão] ASSINADO DIGITALMENTE│
@@ -639,15 +642,15 @@ erDiagram
    │ 08/12/2026 15:20:31 -03:00    │
    └───────────────────────────────┘
    ```
-   - **Brasão (`brasao.png`):** o servidor verifica a existência do arquivo `brasao.png` na pasta de configuração (ex.: `/app/config/brasao.png`). Se o arquivo existir, desenha o brasão no cabeçalho da Página de Assinaturas e no canto do card; se não existir, desenha um **quadrado branco** (placeholder neutro) no lugar, sem erro.
-4. Acrescentar widgets e campos de assinatura numa página existente, em atualização incremental, é uma **mudança permitida** pelos validadores (Adobe, ITI, DSS). **Acrescentar páginas** depois de assinado não é permitido, por isso a reserva prévia de 20+ slots em 1 página resolve o problema de antemão.
-5. A data/hora gravada no card e no CMS (`signingTime`) é a **hora oficial do servidor** (sincronizado via NTP) no momento do `prepare`.
+   - **Brasão (`brasao.png`):** o servidor verifica a existência do arquivo `brasao.png` na pasta de configuração (`assinador.config-dir`: `/app/config` em produção, montada de `deploy/config/`; em desenvolvimento, `deploy/config/` direto). Recomendado: PNG com fundo transparente e lado ≥ 300 px (nítido na impressão do cabeçalho), desenhado mantendo a proporção. Se o arquivo existir, desenha o brasão no cabeçalho da Página de Assinaturas e no canto do card; se não existir, desenha um **quadrado branco** (placeholder neutro) no lugar, sem erro.
+4. **Preencher campos de assinatura já existentes** é a mudança incremental mais segura para os validadores (Adobe, ITI, DSS): como os campos e widgets nascem na v001, antes da 1ª assinatura, as assinaturas seguintes não alteram os `/Annots` da página. **Acrescentar páginas** depois de assinado não é permitido, por isso a reserva prévia de 20+ slots em 1 página resolve o problema de antemão. O brasão é gravado uma vez como XObject na v001 e reutilizado pelos cards.
+5. A data/hora gravada no card e no `/M` do dicionário de assinatura é a **hora oficial do servidor** (sincronizado via NTP) no momento do `prepare`.
 
 ### 9.6 Padrão de assinatura, política ICP-Brasil e evolução para TSA
 
-- **Padrão adotado na v1: PAdES Baseline B-B** (ETSI EN 319 142-1): `SubFilter = ETSI.CAdES.detached`, CMS (RFC 5652 / PKCS#7) com certificado X.509 v3 e cadeia, `signingCertificateV2`, digest SHA-256 e `signingTime` preenchido com a hora do servidor.
+- **Padrão adotado na v1: PAdES Baseline B-B** (ETSI EN 319 142-1): `SubFilter = ETSI.CAdES.detached`, CMS (RFC 5652 / PKCS#7) com certificado X.509 v3 e cadeia, `signingCertificateV2` e digest SHA-256. A hora do servidor vai no `/M` do dicionário de assinatura; o atributo `signing-time` **não** é incluído (proibido no baseline).
 - Algoritmos: RSA PKCS#1 v1.5 ou PSS com SHA-256 (padrão ICP-Brasil); ECDSA, se aplicável.
-- **Homogeneidade e Política ICP-Brasil (AD-RB):** na v1, mantemos o mesmo perfil PAdES Baseline B-B para **ICP-Brasil e AC-Defesa**, mantendo a base simples e homogênea. Como é desejável exibir *"Aderente à política ICP-Brasil"* no Verificador ITI, o protocolo `prepare` já prevê um campo opcional de política (OID + hash da política DOC-ICP-15) para que, **ao final do projeto**, possamos ativar a inclusão de `signaturePolicyIdentifier` (AD-RB para certificados ICP-Brasil) sem alterar a arquitetura do agente.
+- **Homogeneidade e Política ICP-Brasil (AD-RB):** na v1, mantemos o mesmo perfil PAdES Baseline B-B para **ICP-Brasil e AC-Defesa**, mantendo a base simples e homogênea. Como é desejável exibir *"Aderente à política ICP-Brasil"* no Verificador ITI, o protocolo `prepare` prevê um campo opcional de política (OID + hash da política DOC-ICP-15). **A decisão de incluir ou não o `signaturePolicyIdentifier` (AD-RB) é tomada no início da F4**, e não no fim: o atributo entra no CMS montado pelo agente e transforma o perfil em PAdES-EPES, então decidir tarde obrigaria a refazer os testes de conformidade.
 - **Evolução para Carimbo do Tempo (TSA — PAdES B-T / AD-RT):** não será implementado nesta versão por não haver ACT oficial homologada disponível. O espaço de `/Contents` já fica reservado com folga (32 KB) e o serviço de `finalize` tem ponto de extensão isolado (`TimestampProvider`, padrão no-op na v1) para plugar uma TSA RFC 3161 no futuro.
 - Evolução posterior: **PAdES B-LT/B-LTA** (DSS com LCR/OCSP e carimbo de arquivamento).
 
@@ -746,11 +749,14 @@ services:
     depends_on:
       db: { condition: service_healthy }
     environment:
+      ASSINADOR_DB_EMBEDDED_ENABLED: "false"       # usa o contêiner db, não o PostgreSQL embutido
+      ASSINADOR_DEV_DADOS_FICTICIOS: "false"
       SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/assinador
       SPRING_DATASOURCE_USERNAME: assinador
-      APP_STORAGE_ROOT: /app/data
-      APP_TRUSTSTORE_DIR: /app/truststore
-      APP_CONFIG_DIR: /app/config
+      ASSINADOR_STORAGE_ROOT: /app/data
+      ASSINADOR_TOKEN_KEY_FILE: /run/secrets/jwt_signing_key
+      ASSINADOR_TRUSTSTORE_DIR: /app/truststore
+      ASSINADOR_CONFIG_DIR: /app/config
     volumes:
       - ${ASSINADOR_DATA_DIR}:/app/data            # PDFs persistidos no host
       - ./truststore:/app/truststore:ro             # raízes ICP-Brasil e AC-Defesa
@@ -780,7 +786,7 @@ secrets:
 - **Persistência:** PDFs na pasta do host (`ASSINADOR_DATA_DIR`); metadados no volume `pgdata`.
 - **Backup:** `pg_dump` e depois cópia da pasta de PDFs (§9.2).
 - **Imagens:** versões fixadas e varredura de vulnerabilidades (Trivy) no CI.
-- **Desenvolvimento:** `docker-compose.override.yml` com a porta do banco exposta e a CA de testes.
+- **Desenvolvimento:** PostgreSQL embutido (zonky, PostgreSQL 16) dentro do próprio servidor, com dados em `server/data/pgdata`; sem Docker. Para produção: `ASSINADOR_DB_EMBEDDED_ENABLED=false` + `SPRING_DATASOURCE_*` apontando para o contêiner `db`.
 
 ---
 
@@ -847,6 +853,8 @@ secrets:
 | Captura do PIN pelo navegador/extensões | O PIN nunca passa pelo navegador. |
 | Vazamento de chave | Chave em memória por no máximo 60 s sem uso; buffers zerados; nada em disco nem em log. |
 | Replay do login | Nonce de uso único com TTL. |
+| Token reaproveitado após logout | Revogação por `jti` no servidor. |
+| Signatário alegar que não leu o documento | Declaração de leitura e concordância obrigatória na janela nativa (RF18), registrada no servidor e, a partir da F4, no `/Reason` da assinatura PAdES. |
 | Certificado de AC não aceita, expirado ou revogado | Trust store restrito a ICP-Brasil + AC-Defesa; LCR/OCSP no login, no autocadastro e no finalize. |
 | Autocadastro indevido | Ambiente em rede militar controlada (documentos não confidenciais); ainda exige posse da chave privada (desafio assinado) e certificado válido ICP-Brasil/AC-Defesa. |
 | Assinar algo diferente do documento esperado | O agente confere o incremento sobre a versão base e calcula o digest do ByteRange ele mesmo. |
@@ -866,8 +874,8 @@ secrets:
 | **F1 — Esqueleto do agente** | 2 semanas | Binário Go com bandeja, servidor loopback endurecido, bootstrap por cookie, log de 200 linhas + `/log` SSE, SPA embutida, **janelas nativas** (arquivo, PIN, confirmação) em Windows e Linux. |
 | **F2 — PKI, login e autocadastro** | 2,5 semanas | `KeyProvider` + PKCS#12 + stub PKCS#11, sessão de chave de 60 s, desafio-resposta, trust store ICP-Brasil/AC-Defesa, LCR/OCSP, extração de CPF/nome, **autocadastro**, renovação de certificado, JWT, telas de login e cadastro. |
 | **F3 — Documentos, fluxo e ações do remetente** | 2,5 semanas | Upload validado, **armazenamento em pasta externa**, signatários ordenados (remetente opcional), motor de fluxo, **cancelar/recolher/reenviar/encaminhar/reenviar a pulado**, árvore com visibilidade total, download livre e **alertas de permanência (5/10/15 dias)**, painel de acompanhamento, auditoria, SSE. |
-| **F4 — Assinatura PAdES B-B** | 3 semanas | Prepare incremental, CMS no agente (com hora do servidor), finalize com validação e gancho `TimestampProvider` (no-op na v1), lease/lock/revisão, envio automático, retorno ao remetente na conclusão, verificação. |
-| **F5 — Página de assinaturas e cards visíveis** | 1,5 semana | Página de assinaturas reservada (grade compacta estilo Gov.BR, 20+ slots), alocação dinâmica de slots sem lacunas, cards visíveis com `brasao.png` (ou quadrado branco), validação no Adobe Reader e no Verificador ITI, avaliação de ativação da política ICP-Brasil (AD-RB). |
+| **F4 — Assinatura PAdES B-B** | 3 semanas | **Decisão AD-RB (sim/não) no início da fase**, prepare incremental preenchendo campo existente, CMS no agente (sem `signing-time`; hora do servidor no `/M`), finalize com validação e gancho `TimestampProvider` (no-op na v1), lease/lock/revisão, envio automático, retorno ao remetente na conclusão, verificação. |
+| **F5 — Página de assinaturas e cards visíveis** | 1,5 semana | Página de assinaturas reservada (grade compacta estilo Gov.BR, 20+ slots, campos vazios pré-criados), alocação dinâmica de slots sem lacunas, cards visíveis com `brasao.png` (ou quadrado branco), validação no Adobe Reader, no Verificador ITI e no DSS. |
 | **F6 — Empacotamento e endurecimento** | 2 semanas | MSI/NSIS (Windows), AppImage/.deb/.rpm (Linux) com dependências (zenity) e autostart, code signing, matriz de SOs, revisão de segurança, backup e restauração testados. |
 | **F7 — Homologação** | 1–2 semanas | Testes de aceitação com certificados reais ICP-Brasil e AC-Defesa, correções, documentação. |
 | **Total estimado** | **~15,5–16,5 semanas** | Inclui assinatura visível na página de assinaturas já na v1. |
@@ -878,7 +886,7 @@ flowchart LR
     F0 --> SV["Servidor: modelo de dados, PKI, storage\n(paralelo a F1)"] --> F2
 ```
 
-**Backlog futuro:** token USB PKCS#11, carimbo do tempo (ACT/TSA RFC 3161 → PAdES B-T / AD-RT), PAdES-LT/LTA, alerta/bloqueio de upload duplicado (via `sha256_original`), notificações por e-mail, edição livre da lista de signatários durante o fluxo.
+**Backlog futuro:** leitor de PDF na tela, token USB PKCS#11, carimbo do tempo (ACT/TSA RFC 3161 → PAdES B-T / AD-RT), PAdES-LT/LTA, alerta/bloqueio de upload duplicado (via `sha256_original`), notificações por e-mail, edição livre da lista de signatários durante o fluxo.
 
 ---
 
@@ -903,10 +911,10 @@ flowchart LR
 | Risco | Prob. | Impacto | Mitigação |
 |---|---|---|---|
 | Layout de campos dos certificados AC-Defesa diferente do ICP-Brasil | Média | Médio | Obter certificados reais e cadeias oficiais cedo (antes da F2); extrator parametrizado por hierarquia. |
-| Validadores sinalizarem "alterações" pelos widgets incrementais | Baixa | Alto | Página criada antes da 1ª assinatura e só campos de assinatura acrescentados; testes no ITI, Adobe e DSS desde a F5. |
+| Validadores sinalizarem "alterações" nas atualizações incrementais | Média | Alto | Página **e campos de assinatura vazios** criados na v001, antes da 1ª assinatura; cada assinatura só preenche um campo existente; testes no ITI, Adobe e DSS desde a F4. |
 | Janelas nativas no Linux (zenity ausente, Wayland) | Média | Médio | Dependência nos pacotes; testes em GNOME/KDE/Wayland; fallback kdialog/qarma. |
 | Bandeja no GNOME sem AppIndicator | Alta | Médio | Documentar a extensão; atalho `.desktop`. |
-| Perda ou corrupção da pasta de PDFs no host | Baixa | Alto | Arquivos imutáveis + SHA-256 + backup testado + armazenamento redundante (RAID/snapshot). |
+| Perda ou corrupção da pasta de PDFs no host | Baixa | Alto | Só acréscimos + troca atômica + SHA-256 + backup testado + armazenamento redundante (RAID/snapshot). |
 | Mesmo PDF enviado por duas pessoas diferentes (fluxos duplicados) | Média | Baixo | Limitação aceita nesta versão; `sha256_original` já é persistido para permitir alerta/detecção de duplicidade no futuro. |
 | PDFs de terceiros incompatíveis com atualização incremental | Média | Médio | Bateria de PDFs reais; rejeição clara no upload. |
 
@@ -932,7 +940,17 @@ flowchart LR
 | PIN | Digitado **numa janela nativa do agente**. A confirmação de assinatura também é nativa. |
 | Bloqueio de tela do SO | **Não fecha a chave antecipadamente**; permanece apenas o TTL deslizante de 60 s. |
 | Carimbo do tempo (TSA) | **Fora da v1** (não há TSA oficial homologada disponível). Usa-se a **hora do servidor** (PAdES B-B); arquitetura pronta para TSA no futuro. |
-| Política ICP-Brasil (AD-RB) | **Desejável**, mas mantida homogênea (PAdES B-B padrão) durante o desenvolvimento e avaliada/ativada no final (F5). |
+| Política ICP-Brasil (AD-RB) | **Desejável**. Decisão de adotar ou não tomada **no início da F4**, porque altera o CMS montado no agente. |
+| Hora da assinatura no PDF | Entrada `/M` do dicionário de assinatura (hora do servidor). Sem atributo CMS `signing-time`. |
+| Campos de assinatura | Criados **vazios na v001**, um por slot; cada assinatura preenche o próximo. |
+| Permanência de usuários | **Autocadastro soberano e gestão descentralizada**: não há administrador nem desativação. Quem entrou, não sai. |
+| Certificados antigos | **Mantidos para sempre** em `user_certificates`, para validar documentos já assinados. Regras de troca de certificado/chave: em aberto, fora da v1. |
+| Leitura antes de assinar | **Não exigida**, mas o signatário **declara que leu e concorda** em toda assinatura (RF18); alegar não ter lido não serve de justificativa. O PDF fica disponível para download. |
+| Leitor de PDF na tela | **Futuro.** Por enquanto, quem quiser ler baixa o PDF. |
+| Interface | HTML/CSS/JS puro embutido no agente (sem React/Vite). |
+| Versão do Go | **1.26+**. |
+| Logout | **Revoga o token** no servidor (lista de bloqueio por `jti`). |
+| Auditoria imutável | **Futuro** (talvez blockchain). Na v1, auditoria comum no banco. |
 | Assinatura visível | **Na v1**: **página de assinaturas reservada de antemão** no fim do PDF, com grade compacta estilo Gov.BR de pelo menos **20 slots** por página (4 colunas × 5+ linhas) e alocação sequencial sob demanda. |
 | Brasão / logotipo | Carrega `brasao.png` da pasta de configuração, se existir; caso contrário, desenha um **quadrado branco**. |
 | Docker | **Um contêiner por aplicação** (`api`, `db`). |

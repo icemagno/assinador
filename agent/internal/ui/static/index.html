@@ -14,6 +14,7 @@
     </div>
     <div class="topbar-actions">
       <span id="agent-conn-badge" class="badge badge-open" title="Conexão local com o agente (127.0.0.1)">🟢 Agente conectado</span>
+      <span id="backend-conn-badge" class="badge badge-locked" title="Servidor do Assinador">⏳ Servidor...</span>
       <span id="header-user-name" class="topbar-user hidden"></span>
       <span id="header-key-badge" class="badge badge-locked hidden"></span>
       <a href="/log" target="_blank" rel="noopener">Log (200 linhas)</a>
@@ -41,7 +42,7 @@
     <section class="card">
       <h1>Autenticação por Certificado Digital</h1>
       <p class="subtitle">
-        Selecione seu arquivo de chaveiro (keystore PKCS#12) e confirme sua identidade com a senha na janela do agente.
+        Insira seu token USB, selecione seu arquivo de certificado (PKCS#12) ou use um certificado instalado no Windows.
       </p>
 
       <div class="provider-tabs" role="tablist" aria-label="Método de certificado">
@@ -52,16 +53,23 @@
           <span class="provider-tab-desc">Arquivo .p12 ou .pfx no computador</span>
         </button>
 
-        <button type="button" class="provider-tab" data-provider="pkcs11" disabled title="Previsto para versão futura">
+        <button type="button" class="provider-tab" data-provider="windows">
+          <span class="provider-tab-title">
+            <span>🪟 Certificado do Windows</span>
+          </span>
+          <span class="provider-tab-desc">Instalado no Windows</span>
+        </button>
+
+        <button type="button" class="provider-tab" data-provider="pkcs11" disabled title="Procurando programa do token...">
           <span class="provider-tab-title">
             <span>🔌 Token USB</span>
-            <span class="tag-soon">Em breve</span>
+            <span id="token-tag" class="tag-soon">Procurando…</span>
           </span>
           <span class="provider-tab-desc">Smartcard / Token criptográfico PKCS#11</span>
         </button>
       </div>
 
-      <label class="field-label" for="keystore-path">Keystore / Chaveiro selecionado</label>
+      <label id="keystore-label" class="field-label" for="keystore-path">Keystore / Chaveiro selecionado</label>
       <div class="keystore-row">
         <input
           id="keystore-path"
@@ -89,7 +97,8 @@
 
       <p class="security-note">
         🔒 <strong>Segurança local:</strong> a senha (PIN) é solicitada em uma janela nativa do sistema operacional
-        pelo agente local e nunca passa pelo navegador nem pela rede. O keystore permanece aberto por no máximo
+        pelo agente local e nunca passa pelo navegador nem pela rede. Ao inserir o token, o agente o detecta e já pede o PIN.
+        O certificado permanece aberto por no máximo
         <strong>1 minuto</strong> sem uso.
       </p>
     </section>
@@ -237,7 +246,7 @@
   <div id="upload-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="upload-modal-title">
     <div class="modal-panel">
       <div class="modal-header">
-        <h2 id="upload-modal-title" style="margin:0;">Novo documento para assinatura</h2>
+        <h2 id="upload-modal-title" style="margin:0;">Novo documento</h2>
         <button id="btn-close-modal" type="button" class="icon-btn" title="Fechar">✕</button>
       </div>
 
@@ -248,9 +257,10 @@
       </div>
 
       <label class="field-label">
-        2. Defina a ordem dos signatários
-        <span id="signer-slot-info" style="font-weight:400; color:#475569; font-size:0.82rem;">(0 selecionado(s) · página reservada: 20 slots)</span>
+        2. Signatários, em ordem
+        <span id="signer-slot-info" style="font-weight:400; color:#475569; font-size:0.82rem;">(0 selecionado(s) · máx. 20)</span>
       </label>
+      <div id="signer-rule-hint" class="signer-hint">Inclua ao menos uma pessoa além de você. Você já está em 1º; retire seu nome se só for encaminhar.</div>
       <div class="signer-columns">
         <div>
           <div style="font-size:0.78rem; font-weight:600; color:#475569; margin-bottom:0.35rem;">Usuários cadastrados</div>
@@ -266,7 +276,7 @@
 
       <div class="modal-footer">
         <button id="btn-cancel-upload" type="button" class="btn btn-secondary">Cancelar</button>
-        <button id="btn-submit-upload" type="button" class="btn btn-primary" disabled>Enviar e iniciar fluxo</button>
+        <button id="btn-submit-upload" type="button" class="btn btn-primary" disabled>Carregar e iniciar fluxo</button>
       </div>
     </div>
   </div>

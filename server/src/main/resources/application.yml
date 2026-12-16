@@ -5,6 +5,8 @@ server:
 spring:
   application:
     name: assinador-server
+  flyway:
+    locations: classpath:db/migration
   servlet:
     multipart:
       max-file-size: 50MB
@@ -16,3 +18,27 @@ logging:
     br.mil.assinador: INFO
   pattern:
     console: "%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} %-5level [%logger{24}] %msg%n"
+
+# Banco de dados
+#   Desenvolvimento (padrão): PostgreSQL embutido (zonky), dados em ./data/pgdata.
+#   Produção: ASSINADOR_DB_EMBEDDED_ENABLED=false + SPRING_DATASOURCE_URL/USERNAME/PASSWORD
+#             apontando para o contêiner postgres:16 (ver plano.md §9.8).
+#   Tudo que o servidor grava localmente fica em ./data (relativo à pasta de onde ele é iniciado):
+#   ./data/pgdata (banco), ./data/documents (PDFs), ./data/token.key (chave dos tokens).
+#   Para recomeçar do zero: parar o servidor e apagar ./data.
+assinador:
+  # Pasta de configuração (somente leitura): brasao.png opcional para a página e os cards de
+  # assinatura. Sem o arquivo, desenha-se um quadrado branco. Produção: /app/config (montado de deploy/config).
+  config-dir: ../deploy/config
+  storage:
+    root: ./data
+  token:
+    key-file: ./data/token.key
+  dev:
+    dados-ficticios: true     # usuários e documentos de exemplo — DESLIGAR em produção
+  db:
+    embedded:
+      enabled: true
+      data-dir: ./data/pgdata
+      port: 54329
+      database: assinador

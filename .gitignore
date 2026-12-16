@@ -33,3 +33,7 @@ server/target/
 *.pem
 deploy/secrets/
 .env
+
+# Dados locais do servidor (PostgreSQL embutido, PDFs)
+server/data/
+test/saida/

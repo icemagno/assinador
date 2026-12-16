@@ -1,229 +1,174 @@
 package br.mil.assinador.documents;
 
+import br.mil.assinador.audit.AuditService;
+import br.mil.assinador.auth.CertificateInspector;
+import br.mil.assinador.auth.CertificateInspector.CertInfo;
+import br.mil.assinador.signing.PdfSigningService;
+import br.mil.assinador.signing.SignatureCardRenderer.CardData;
+import java.security.cert.X509Certificate;
+import br.mil.assinador.db.Sql;
 import br.mil.assinador.documents.DocumentDtos.DocumentDetailDto;
 import br.mil.assinador.documents.DocumentDtos.DocumentSummaryDto;
 import br.mil.assinador.documents.DocumentDtos.SignatureStepDto;
 import br.mil.assinador.documents.DocumentDtos.TreeFolderDto;
 import br.mil.assinador.documents.DocumentDtos.TreeResponseDto;
 import br.mil.assinador.documents.DocumentDtos.UserDto;
-import br.mil.assinador.users.UserRecord;
+import br.mil.assinador.storage.DocumentStorage;
 import br.mil.assinador.users.UserService;
-import java.io.ByteArrayOutputStream;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.LocalDate;
-import java.time.LocalTime;
-import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.server.ResponseStatusException;
 
 /**
- * Serviço de documentos e fluxo sequencial (em memória nesta fase sem banco de dados,
- * fornecendo a árvore oficial ao agente local).
+ * Documentos e fluxo sequencial (PostgreSQL + PDFs em disco).
+ *
+ * <p>Toda ação sobre um documento roda numa transação com {@code SELECT … FOR UPDATE} na linha do
+ * documento, então duas ações simultâneas no mesmo documento são serializadas. Cada ação incrementa
+ * {@code revisao_fluxo}.
+ *
+ * <p>Um arquivo por documento. Cada assinatura (PAdES B-B) é acrescentada ao próprio arquivo:
+ * prepare (servidor) → CMS montado e assinado no agente → finalize (servidor confere e grava).
  */
 @Service
 public class DocumentService {
 
     private static final Logger log = LoggerFactory.getLogger(DocumentService.class);
-    private static final int DEFAULT_SLOT_CAPACITY = 20;
-    private static final ZoneId ZONE_BR = ZoneId.of("America/Sao_Paulo");
+    public static final int DEFAULT_SLOT_CAPACITY = 20;
 
+    private final JdbcClient db;
     private final UserService userService;
-    private final Map<String, StoredDoc> docs = new ConcurrentHashMap<>();
-    private final AtomicInteger docSeq = new AtomicInteger(100);
-    private volatile boolean seededForAgent = false;
+    private final DocumentStorage storage;
+    private final AuditService audit;
+    private final PdfSigningService pdfSigning;
+    private final CertificateInspector inspector;
 
-    public DocumentService(UserService userService) {
+    public DocumentService(JdbcClient db, UserService userService, DocumentStorage storage, AuditService audit,
+                           PdfSigningService pdfSigning, CertificateInspector inspector) {
+        this.db = db;
         this.userService = userService;
+        this.storage = storage;
+        this.audit = audit;
+        this.pdfSigning = pdfSigning;
+        this.inspector = inspector;
     }
 
     public record DownloadedPdf(String filename, byte[] bytes) {}
 
-    private static class MutableStep {
+    // ---------------------------------------------------------------- modelo interno
+
+    static final class Step {
+        UUID id;
+        boolean isNew;
         int order;
         Integer slot;
-        String userId;
+        UUID userId;
         String status;
         Instant receivedAt;
         Instant signedAt;
-        String certFingerprint;
+        UUID certificateId;
+        byte[] certFingerprint;
+        UUID signedVersionId;
+        Instant declarationAt;
+        UUID reinviteOf;
 
-        MutableStep(int order, Integer slot, String userId, String status, Instant receivedAt, Instant signedAt, String fp) {
-            this.order = order;
-            this.slot = slot;
-            this.userId = userId;
-            this.status = status;
-            this.receivedAt = receivedAt;
-            this.signedAt = signedAt;
-            this.certFingerprint = fp;
+        static Step fresh(int order, UUID userId, String status, Instant receivedAt) {
+            Step s = new Step();
+            s.id = UUID.randomUUID();
+            s.isNew = true;
+            s.order = order;
+            s.userId = userId;
+            s.status = status;
+            s.receivedAt = receivedAt;
+            return s;
         }
     }
 
-    private static class StoredDoc {
-        String id;
+    static final class Doc {
+        UUID id;
         String title;
         String status;
-        String senderId;
-        String holderId;
+        UUID senderId;
+        UUID holderId;
         Instant holderSince;
         Instant createdAt;
+        int currentVersion;
+        int flowRevision;
         int slotCapacity;
         int slotsUsed;
-        byte[] pdfBytes;
-        String sha256;
-        List<MutableStep> steps;
+        byte[] sha256Original;
+        String path;
+        List<Step> steps = new ArrayList<>();
     }
 
-    public synchronized void ensureExampleTreeSeeded(UserRecord authenticatedUser) {
-        if (seededForAgent) {
-            return;
-        }
-        seededForAgent = true;
-
-        LocalDate today = LocalDate.now(ZONE_BR);
-        java.util.function.Function<int[], Instant> daysAgo = arr ->
-                today.minusDays(arr[0]).atTime(LocalTime.of(arr[1], arr[2])).atZone(ZONE_BR).toInstant();
-
-        // 1. Na pasta do usuário autenticado há 2 dias (verde 🟢), pronto para assinar.
-        Instant t1Rec = daysAgo.apply(new int[]{2, 14, 20});
-        Instant t1Signed = daysAgo.apply(new int[]{2, 14, 18});
-        addSeedDoc("DOC-2026-001", "Termo_de_Recebimento_Material.pdf", "EM_ASSINATURA",
-                "usr-ana", authenticatedUser.id(), t1Rec, daysAgo.apply(new int[]{3, 10, 0}), 1,
-                List.of(
-                        new MutableStep(1, 1, "usr-ana", "ASSINADA", daysAgo.apply(new int[]{3, 10, 0}), t1Signed, "4A:11:9C:…:E2:01"),
-                        new MutableStep(2, null, authenticatedUser.id(), "ATUAL", t1Rec, null, null),
-                        new MutableStep(3, null, "usr-carlos", "PENDENTE", null, null, null)
-                ));
-
-        // 2. Na pasta do usuário autenticado há 7 dias (amarelo 🟡), última etapa.
-        Instant t2Rec = daysAgo.apply(new int[]{7, 9, 45});
-        addSeedDoc("DOC-2026-002", "Ordem_de_Servico_042.pdf", "EM_ASSINATURA",
-                "usr-carlos", authenticatedUser.id(), t2Rec, daysAgo.apply(new int[]{9, 8, 30}), 2,
-                List.of(
-                        new MutableStep(1, 1, "usr-carlos", "ASSINADA", daysAgo.apply(new int[]{9, 8, 30}), daysAgo.apply(new int[]{8, 16, 10}), "91:08:FA:…:44:7B"),
-                        new MutableStep(2, 2, "usr-bruno", "ASSINADA", daysAgo.apply(new int[]{8, 16, 10}), t2Rec, "7C:22:0F:…:11:9A"),
-                        new MutableStep(3, null, authenticatedUser.id(), "ATUAL", t2Rec, null, null)
-                ));
-
-        // 3. Enviado PELO usuário autenticado, parado com Ana Souza há 12 dias (laranja 🟠).
-        Instant t3Rec = daysAgo.apply(new int[]{12, 11, 5});
-        addSeedDoc("DOC-2026-003", "Plano_Manutencao_Frota_2026.pdf", "EM_ASSINATURA",
-                authenticatedUser.id(), "usr-ana", t3Rec, daysAgo.apply(new int[]{14, 15, 0}), 1,
-                List.of(
-                        new MutableStep(1, 1, authenticatedUser.id(), "ASSINADA", daysAgo.apply(new int[]{14, 15, 0}), t3Rec, shortFp(authenticatedUser.certFingerprint())),
-                        new MutableStep(2, null, "usr-ana", "ATUAL", t3Rec, null, null),
-                        new MutableStep(3, null, "usr-daniela", "PENDENTE", null, null, null),
-                        new MutableStep(4, null, "usr-eduardo", "PENDENTE", null, null, null)
-                ));
-
-        // 4. De outro remetente, parado com Bruno Reis há 18 dias (vermelho 🔴).
-        Instant t4Rec = daysAgo.apply(new int[]{18, 16, 40});
-        addSeedDoc("DOC-2026-004", "Oficio_118_Inspecao_Logistica.pdf", "EM_ASSINATURA",
-                "usr-daniela", "usr-bruno", t4Rec, t4Rec, 0,
-                List.of(
-                        new MutableStep(1, null, "usr-bruno", "ATUAL", t4Rec, null, null),
-                        new MutableStep(2, null, "usr-eduardo", "PENDENTE", null, null, null)
-                ));
-
-        // 5. Concluído do usuário autenticado (voltou à pasta dele), com 1 etapa pulada.
-        Instant t5Done = daysAgo.apply(new int[]{1, 17, 12});
-        addSeedDoc("DOC-2026-005", "Ata_Reuniao_Comissao_Tecnica.pdf", "CONCLUIDO",
-                authenticatedUser.id(), authenticatedUser.id(), t5Done, daysAgo.apply(new int[]{6, 9, 0}), 2,
-                List.of(
-                        new MutableStep(1, 1, "usr-ana", "ASSINADA", daysAgo.apply(new int[]{6, 9, 0}), daysAgo.apply(new int[]{5, 10, 30}), "4A:11:9C:…:E2:01"),
-                        new MutableStep(2, null, "usr-eduardo", "PULADA", daysAgo.apply(new int[]{5, 10, 30}), null, null),
-                        new MutableStep(3, 2, "usr-daniela", "ASSINADA", daysAgo.apply(new int[]{3, 14, 0}), t5Done, "5E:90:B1:…:3D:88")
-                ));
-
-        // 6. Recolhido pelo usuário autenticado.
-        Instant t6Rec = daysAgo.apply(new int[]{3, 13, 15});
-        addSeedDoc("DOC-2026-006", "Convenio_Cooperacao_TI.pdf", "RECOLHIDO",
-                authenticatedUser.id(), authenticatedUser.id(), t6Rec, daysAgo.apply(new int[]{5, 11, 20}), 1,
-                List.of(
-                        new MutableStep(1, 1, "usr-bruno", "ASSINADA", daysAgo.apply(new int[]{5, 11, 20}), daysAgo.apply(new int[]{4, 15, 0}), "7C:22:0F:…:11:9A"),
-                        new MutableStep(2, null, "usr-carlos", "PENDENTE", null, null, null),
-                        new MutableStep(3, null, "usr-daniela", "PENDENTE", null, null, null)
-                ));
-
-        log.info("Árvore inicial de exemplo criada no backend ({} documentos) vinculada ao usuário '{}'.",
-                docs.size(), authenticatedUser.fullName());
-    }
-
-    private void addSeedDoc(String id, String title, String status, String senderId, String holderId,
-                            Instant holderSince, Instant createdAt, int slotsUsed, List<MutableStep> steps) {
-        StoredDoc d = new StoredDoc();
-        d.id = id;
-        d.title = title;
-        d.status = status;
-        d.senderId = senderId;
-        d.holderId = holderId;
-        d.holderSince = holderSince;
-        d.createdAt = createdAt;
-        d.slotCapacity = DEFAULT_SLOT_CAPACITY;
-        d.slotsUsed = slotsUsed;
-        d.steps = new ArrayList<>(steps);
-        d.pdfBytes = buildMinimalPdf(title, id, userName(senderId));
-        d.sha256 = sha256Hex(d.pdfBytes);
-        docs.put(id, d);
-    }
+    // ---------------------------------------------------------------- consultas
 
     public List<UserDto> listUsers(String currentUserId) {
         return userService.listAllSorted().stream()
-                .map(u -> new UserDto(u.id(), u.fullName(), u.id().equals(currentUserId)))
+                .map(u -> new UserDto(u.id().toString(), u.fullName(), u.id().toString().equals(currentUserId)))
                 .toList();
     }
 
-    public synchronized TreeResponseDto getTree(String currentUserId) {
+    @Transactional(readOnly = true)
+    public TreeResponseDto getTree(String currentUserId) {
         Instant now = Instant.now();
-        List<UserRecord> users = userService.listAllSorted();
+        Map<UUID, String> names = userService.namesById();
+        UUID me = UUID.fromString(currentUserId);
 
-        Map<String, List<DocumentSummaryDto>> byHolder = new HashMap<>();
-        for (StoredDoc d : docs.values()) {
-            DocumentSummaryDto sum = toSummary(d, currentUserId, now);
-            byHolder.computeIfAbsent(d.holderId, k -> new ArrayList<>()).add(sum);
+        Map<UUID, List<DocumentSummaryDto>> byHolder = new HashMap<>();
+        List<Doc> all = loadAll();
+        for (Doc d : all) {
+            byHolder.computeIfAbsent(d.holderId, k -> new ArrayList<>()).add(toSummary(d, me, now, names));
         }
         for (List<DocumentSummaryDto> list : byHolder.values()) {
             list.sort(Comparator.comparing(DocumentSummaryDto::receivedAt).reversed());
         }
 
-        List<TreeFolderDto> folders = new ArrayList<>(users.size());
-        for (UserRecord u : users) {
-            UserDto ud = new UserDto(u.id(), u.fullName(), u.id().equals(currentUserId));
-            folders.add(new TreeFolderDto(ud, byHolder.getOrDefault(u.id(), List.of())));
-        }
+        List<TreeFolderDto> folders = new ArrayList<>(names.size());
+        names.forEach((id, name) -> folders.add(new TreeFolderDto(
+                new UserDto(id.toString(), name, id.equals(me)), byHolder.getOrDefault(id, List.of()))));
 
         log.info("Árvore enviada ao agente local (usuário='{}', pastas={}, documentos={}).",
-                userName(currentUserId), folders.size(), docs.size());
+                names.getOrDefault(me, currentUserId), folders.size(), all.size());
         return new TreeResponseDto(currentUserId, now, folders);
     }
 
-    public synchronized DocumentDetailDto getDocument(String docId, String currentUserId) {
-        StoredDoc d = requireDoc(docId);
-        return toDetail(d, currentUserId, Instant.now());
+    @Transactional(readOnly = true)
+    public DocumentDetailDto getDocument(String docId, String currentUserId) {
+        Doc d = loadDoc(Sql.parseId(docId, "Documento"), false);
+        return toDetail(d, UUID.fromString(currentUserId), Instant.now(), userService.namesById());
     }
 
-    public synchronized DownloadedPdf getContent(String docId) {
-        StoredDoc d = requireDoc(docId);
-        return new DownloadedPdf(d.title, d.pdfBytes.clone());
+    @Transactional(readOnly = true)
+    public DownloadedPdf getContent(String docId) {
+        Doc d = loadDoc(Sql.parseId(docId, "Documento"), false);
+        return new DownloadedPdf(d.title, readCurrentVersion(d));
     }
 
-    public synchronized DocumentDetailDto createDocument(String currentUserId, String title, byte[] pdfBytes, List<String> signerIds) {
+    // ---------------------------------------------------------------- criação
+
+    @Transactional
+    public DocumentDetailDto createDocument(String currentUserId, String title, byte[] pdfBytes, List<String> signerIds) {
         if (pdfBytes == null || pdfBytes.length < 5
                 || !(pdfBytes[0] == '%' && pdfBytes[1] == 'P' && pdfBytes[2] == 'D' && pdfBytes[3] == 'F' && pdfBytes[4] == '-')) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Arquivo inválido: apenas documentos PDF válidos (%PDF-) são aceitos.");
@@ -232,88 +177,251 @@ public class DocumentService {
         if (!cleanTitle.toLowerCase().endsWith(".pdf")) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Apenas arquivos com extensão .pdf são aceitos.");
         }
-        if (signerIds == null || signerIds.isEmpty()) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Selecione ao menos um signatário.");
+        UUID sender = UUID.fromString(currentUserId);
+        if (signerIds == null) {
+            signerIds = List.of();
         }
-
+        if (signerIds.size() > PdfSigningService.SLOTS_POR_PAGINA) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "Máximo de " + PdfSigningService.SLOTS_POR_PAGINA + " signatários por documento.");
+        }
         Instant now = Instant.now();
-        Set<String> seen = new HashSet<>();
-        List<MutableStep> steps = new ArrayList<>(signerIds.size());
+        Set<UUID> seen = new HashSet<>();
+        List<Step> steps = new ArrayList<>(signerIds.size());
         for (int i = 0; i < signerIds.size(); i++) {
             String sid = signerIds.get(i);
-            if (userService.findById(sid).isEmpty() || !seen.add(sid)) {
+            UUID uid = sid == null ? null : userService.findById(sid).map(u -> u.id()).orElse(null);
+            if (uid == null || !seen.add(uid)) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Lista de signatários inválida ou com repetição.");
             }
-            steps.add(new MutableStep(
-                    i + 1,
-                    null,
-                    sid,
-                    i == 0 ? "ATUAL" : "PENDENTE",
-                    i == 0 ? now : null,
-                    null,
-                    null
-            ));
+            steps.add(Step.fresh(i + 1, uid, i == 0 ? "ATUAL" : "PENDENTE", i == 0 ? now : null));
+        }
+        // Sem fluxo não há processo: é preciso ao menos um signatário além do remetente.
+        if (seen.stream().noneMatch(u -> !u.equals(sender))) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "Inclua ao menos um signatário além de você: sem fluxo não há processo de assinatura.");
         }
 
-        int num = docSeq.incrementAndGet();
-        String id = String.format("DOC-%d-%03d", LocalDate.now(ZONE_BR).getYear(), num);
+        int capacity = PdfSigningService.SLOTS_POR_PAGINA;
 
-        int capacity = Math.max(DEFAULT_SLOT_CAPACITY,
-                ((steps.size() + DEFAULT_SLOT_CAPACITY - 1) / DEFAULT_SLOT_CAPACITY) * DEFAULT_SLOT_CAPACITY);
-
-        StoredDoc d = new StoredDoc();
-        d.id = id;
+        Doc d = new Doc();
+        d.id = UUID.randomUUID();
         d.title = cleanTitle;
         d.status = "EM_ASSINATURA";
-        d.senderId = currentUserId;
+        d.senderId = sender;
         d.holderId = steps.get(0).userId;
         d.holderSince = now;
         d.createdAt = now;
         d.slotCapacity = capacity;
-        d.slotsUsed = 0;
-        d.pdfBytes = pdfBytes.clone();
-        d.sha256 = sha256Hex(d.pdfBytes);
         d.steps = steps;
-        docs.put(id, d);
+        insertNew(d, pdfBytes);
 
+        Map<UUID, String> names = userService.namesById();
+        audit.record("UPLOAD", sender, d.id, null, null, Map.of("titulo", cleanTitle, "etapas", steps.size()));
         log.info("Documento criado via agente: id={} | titulo='{}' | remetente='{}' | detentor='{}' | etapas={}",
-                id, cleanTitle, userName(currentUserId), userName(d.holderId), steps.size());
-        return toDetail(d, currentUserId, now);
+                d.id, cleanTitle, names.get(sender), names.get(d.holderId), steps.size());
+        return toDetail(d, sender, now, names);
     }
 
-    public synchronized DocumentDetailDto signDocument(String docId, String currentUserId, String certFingerprint) {
-        StoredDoc d = requireDoc(docId);
-        if (!"EM_ASSINATURA".equals(d.status) || !currentUserId.equals(d.holderId)) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Apenas o detentor atual da vez pode assinar este documento.");
+    /**
+     * Grava um documento novo: valida o PDF, acrescenta a página de assinaturas e grava o arquivo
+     * único em disco (versão 0 = original, versão 1 = com a página), a linha em documents e as
+     * etapas. Também usado pelos dados fictícios, que chegam com etapas já assinadas.
+     */
+    void insertNew(Doc d, byte[] originalPdf) {
+        byte[] withPage = pdfSigning.withSignaturePage(originalPdf);
+        d.path = storage.pathFor(d.id, d.createdAt);
+        DocumentStorage.PendingWrite w = storage.create(d.path, withPage);
+        bindToTransaction(w);
+        d.sha256Original = sha256(originalPdf);
+        d.currentVersion = 1;
+        db.sql("""
+                INSERT INTO documents (id, remetente_id, titulo, nome_arquivo, status, detentor_id, detentor_desde,
+                    versao_atual, revisao_fluxo, capacidade_slots, slots_utilizados, sha256_original, caminho_relativo,
+                    criado_em, encerrado_em)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?)""")
+                .params(d.id, d.senderId, d.title, d.title, d.status, d.holderId, Sql.ts(d.holderSince),
+                        d.slotCapacity, d.slotsUsed, d.sha256Original, d.path, Sql.ts(d.createdAt),
+                        isClosed(d.status) ? Sql.ts(d.holderSince) : null)
+                .update();
+        insertVersion(d, 0, "ORIGINAL", d.sha256Original, originalPdf.length, d.senderId, d.createdAt);
+        insertVersion(d, 1, "COM_PAGINA_ASSINATURAS", w.info().sha256(), w.info().size(), d.senderId, d.createdAt);
+
+        // Dados fictícios: etapas "já assinadas" recebem uma versão SIMULADA cada (sem assinatura real no PDF).
+        List<Step> signed = d.steps.stream()
+                .filter(s -> "ASSINADA".equals(s.status))
+                .sorted(Comparator.comparing(s -> s.slot))
+                .toList();
+        for (Step s : signed) {
+            s.signedVersionId = newSimulatedVersion(d, s.userId, s.signedAt);
         }
+        persistSteps(d);
+        db.sql("UPDATE documents SET versao_atual = ? WHERE id = ?").params(d.currentVersion, d.id).update();
+    }
+
+    // ---------------------------------------------------------------- assinatura (prepare → agente → finalize)
+
+    public record PreparedSignature(String leaseId, int baseVersion, String baseSha256, Instant signingTime, byte[] pdf) {}
+
+    private static final Duration LEASE_TTL = Duration.ofMinutes(2);
+
+    /**
+     * Reserva a assinatura (lease de 2 min) e devolve o PDF preparado: o arquivo atual + campo de
+     * assinatura com o card no próximo slot + /Contents reservado. O agente confere, assina e chama
+     * {@link #finalizeSignature}.
+     */
+    @Transactional
+    public PreparedSignature prepareSignature(String docId, String currentUserId, String certFingerprint) {
+        UUID me = UUID.fromString(currentUserId);
+        Doc d = loadDoc(Sql.parseId(docId, "Documento"), true);
+        Step cur = requireCurrentSigner(d, me);
         if (d.slotsUsed >= d.slotCapacity) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Limite de slots da página de assinaturas atingido.");
         }
-        MutableStep cur = findCurrentStep(d);
-        if (cur == null || !currentUserId.equals(cur.userId)) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Etapa atual não pertence ao usuário autenticado.");
-        }
+        UUID certId = (certFingerprint == null ? java.util.Optional.<UUID>empty()
+                : userService.findCertificateOfUser(me, certFingerprint))
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.FORBIDDEN,
+                        "O certificado usado não pertence ao usuário autenticado."));
+        closeOpenLeases(d.id, me);
 
+        X509Certificate x509 = userService.certificate(certId);
+        CertInfo info = inspector.inspect(x509);
         Instant now = Instant.now();
-        d.slotsUsed++;
-        cur.status = "ASSINADA";
-        cur.slot = d.slotsUsed;
-        cur.signedAt = now;
-        cur.certFingerprint = shortFp(certFingerprint);
+        int slot = d.slotsUsed + 1;
+        CardData card = new CardData(info.fullName(), info.maskedCpf(), info.issuerCn(), now);
+        PdfSigningService.Prepared prepared = pdfSigning.prepare(readCurrentVersion(d), slot, card, info.fullName());
 
-        advanceOrComplete(d, now);
-        log.info("Assinatura registrada no backend: doc={} ('{}') | signatario='{}' | novo_status={} | novo_detentor='{}'",
-                d.id, d.title, userName(currentUserId), d.status, userName(d.holderId));
-        return toDetail(d, currentUserId, now);
+        UUID leaseId = UUID.randomUUID();
+        String tmpPath = storage.savePrepared(leaseId, prepared.pdf());
+        onRollback(() -> storage.deletePrepared(tmpPath));
+        db.sql("""
+                INSERT INTO signing_leases (id, document_id, step_id, user_id, certificate_id, versao_base, revisao_fluxo,
+                    slot, caminho_preparado, criado_em, expira_em)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""")
+                .params(leaseId, d.id, cur.id, me, certId, d.currentVersion, d.flowRevision, slot, tmpPath,
+                        Sql.ts(now), Sql.ts(now.plus(LEASE_TTL)))
+                .update();
+
+        byte[] baseSha = (byte[]) currentVersionRow(d).get("sha256");
+        log.info("Assinatura preparada: doc={} ('{}') | signatario='{}' | slot={} | lease={}",
+                d.id, d.title, info.fullName(), slot, leaseId);
+        return new PreparedSignature(leaseId.toString(), d.currentVersion, HexFormat.of().formatHex(baseSha), now, prepared.pdf());
     }
 
-    public synchronized DocumentDetailDto cancelDocument(String docId, String currentUserId) {
-        StoredDoc d = requireSender(docId, currentUserId);
+    /** Recebe o CMS do agente, confere, grava no PDF e avança o fluxo. */
+    @Transactional
+    public DocumentDetailDto finalizeSignature(String docId, String currentUserId, String leaseIdStr, byte[] cms) {
+        UUID me = UUID.fromString(currentUserId);
+        Doc d = loadDoc(Sql.parseId(docId, "Documento"), true);
+        UUID leaseId = Sql.parseId(leaseIdStr, "Reserva de assinatura");
+        Lease lease = db.sql("SELECT * FROM signing_leases WHERE id = ? AND document_id = ? FOR UPDATE")
+                .params(leaseId, d.id)
+                .query((rs, n) -> new Lease(Sql.uuid(rs, "user_id"), Sql.uuid(rs, "step_id"), Sql.uuid(rs, "certificate_id"),
+                        rs.getInt("versao_base"), rs.getInt("revisao_fluxo"), rs.getInt("slot"), rs.getString("caminho_preparado"),
+                        Sql.instant(rs, "criado_em"), Sql.instant(rs, "expira_em"), Sql.instant(rs, "encerrado_em")))
+                .optional()
+                .orElseThrow(() -> new NoSuchElementException("Reserva de assinatura não encontrada: " + leaseIdStr));
+        if (!me.equals(lease.userId())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Esta reserva de assinatura é de outro usuário.");
+        }
+        if (lease.closedAt() != null) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Esta reserva de assinatura já foi encerrada.");
+        }
+        Instant leaseStart = lease.createdAt();
+        Instant now = Instant.now();
+        if (now.isAfter(lease.expiresAt())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "O prazo de 2 minutos para concluir a assinatura expirou. Assine novamente.");
+        }
+        if (d.currentVersion != lease.baseVersion() || d.flowRevision != lease.flowRevision()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "O documento mudou desde a preparação. Assine novamente.");
+        }
+        Step cur = requireCurrentSigner(d, me);
+        if (!cur.id.equals(lease.stepId())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "A etapa atual mudou desde a preparação. Assine novamente.");
+        }
+
+        UUID certId = lease.certificateId();
+        X509Certificate x509 = userService.certificate(certId);
+        String tmpPath = lease.preparedPath();
+        byte[] signed = pdfSigning.complete(storage.readPrepared(tmpPath), cms, x509);
+
+        DocumentStorage.PendingWrite w = storage.append(d.path, (byte[]) currentVersionRow(d).get("sha256"), signed);
+        bindToTransaction(w);
+        int number = d.currentVersion + 1;
+        UUID versionId = insertVersion(d, number, "ASSINADA", w.info().sha256(), w.info().size(), me, now);
+        d.currentVersion = number;
+
+        int slot = lease.slot();
+        d.slotsUsed = slot;
+        cur.status = "ASSINADA";
+        cur.slot = slot;
+        cur.signedAt = leaseStart;                 // = /M gravado no PDF e hora do card
+        cur.certificateId = certId;
+        cur.certFingerprint = sha256(encoded(x509));
+        cur.declarationAt = now;
+        cur.signedVersionId = versionId;
+
+        advanceOrComplete(d, now);
+        save(d);
+        db.sql("UPDATE signing_leases SET encerrado_em = now(), resultado = 'FINALIZADO' WHERE id = ?").param(leaseId).update();
+        onCommit(() -> storage.deletePrepared(tmpPath));
+
+        Map<UUID, String> names = userService.namesById();
+        audit.record("ASSINATURA", me, d.id, certId, null,
+                Map.of("slot", slot, "versao", number, "declaracaoLeitura", true, "padrao", "PAdES B-B"));
+        log.info("Documento ASSINADO (PAdES B-B): doc={} ('{}') | signatario='{}' | slot={} | declaracao_leitura=ACEITA | novo_status={} | detentor='{}'",
+                d.id, d.title, names.get(me), slot, d.status, names.get(d.holderId));
+        return toDetail(d, me, now, names);
+    }
+
+    private record Lease(UUID userId, UUID stepId, UUID certificateId, int baseVersion, int flowRevision, int slot,
+                         String preparedPath, Instant createdAt, Instant expiresAt, Instant closedAt) {}
+
+    private Step requireCurrentSigner(Doc d, UUID me) {
+        if (!"EM_ASSINATURA".equals(d.status) || !me.equals(d.holderId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Apenas o detentor atual da vez pode assinar este documento.");
+        }
+        Step cur = findCurrentStep(d);
+        if (cur == null || !me.equals(cur.userId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Etapa atual não pertence ao usuário autenticado.");
+        }
+        return cur;
+    }
+
+    /**
+     * Encerra leases abertos antes de um novo prepare: expirados → EXPIRADO; do próprio usuário
+     * (nova tentativa) → DESCARTADO. Lease válido de outro usuário → 409.
+     */
+    private void closeOpenLeases(UUID docId, UUID me) {
+        List<Map<String, Object>> open = db.sql("""
+                SELECT id, user_id, caminho_preparado, (expira_em < now()) AS expirado
+                  FROM signing_leases WHERE document_id = ? AND encerrado_em IS NULL""")
+                .param(docId).query().listOfRows();
+        for (Map<String, Object> l : open) {
+            boolean expired = Boolean.TRUE.equals(l.get("expirado"));
+            if (!expired && !me.equals(l.get("user_id"))) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "Há uma assinatura em andamento neste documento.");
+            }
+            db.sql("UPDATE signing_leases SET encerrado_em = now(), resultado = ? WHERE id = ?")
+                    .params(expired ? "EXPIRADO" : "DESCARTADO", l.get("id")).update();
+            String path = (String) l.get("caminho_preparado");
+            onCommit(() -> storage.deletePrepared(path));
+        }
+    }
+
+    private boolean hasActiveLease(UUID docId) {
+        return db.sql("SELECT EXISTS (SELECT 1 FROM signing_leases WHERE document_id = ? AND encerrado_em IS NULL AND expira_em > now())")
+                .param(docId).query(Boolean.class).single();
+    }
+
+    @Transactional
+    public DocumentDetailDto cancelDocument(String docId, String currentUserId) {
+        Doc d = requireSender(docId, currentUserId);
         if (!"EM_ASSINATURA".equals(d.status) && !"RECOLHIDO".equals(d.status)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Documento não pode ser cancelado no estado atual.");
         }
         Instant now = Instant.now();
-        for (MutableStep s : d.steps) {
+        for (Step s : d.steps) {
             if ("ATUAL".equals(s.status) || "PENDENTE".equals(s.status)) {
                 s.status = "CANCELADA";
             }
@@ -321,57 +429,45 @@ public class DocumentService {
         d.status = "CANCELADO";
         d.holderId = d.senderId;
         d.holderSince = now;
-        log.info("Fluxo cancelado pelo remetente '{}': doc={} ('{}')", userName(currentUserId), d.id, d.title);
-        return toDetail(d, currentUserId, now);
+        return finishAction(d, "CANCELAR", now, "Fluxo cancelado pelo remetente");
     }
 
-    public synchronized DocumentDetailDto recallDocument(String docId, String currentUserId) {
-        StoredDoc d = requireSender(docId, currentUserId);
+    @Transactional
+    public DocumentDetailDto recallDocument(String docId, String currentUserId) {
+        Doc d = requireSender(docId, currentUserId);
         if (!"EM_ASSINATURA".equals(d.status)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Apenas documentos em assinatura podem ser recolhidos.");
         }
         Instant now = Instant.now();
-        MutableStep cur = findCurrentStep(d);
+        Step cur = findCurrentStep(d);
         if (cur != null) {
             cur.status = "PENDENTE";
         }
         d.status = "RECOLHIDO";
         d.holderId = d.senderId;
         d.holderSince = now;
-        log.info("Documento recolhido pelo remetente '{}': doc={} ('{}')", userName(currentUserId), d.id, d.title);
-        return toDetail(d, currentUserId, now);
+        return finishAction(d, "RECOLHER", now, "Documento recolhido pelo remetente");
     }
 
-    public synchronized DocumentDetailDto resendDocument(String docId, String currentUserId) {
-        StoredDoc d = requireSender(docId, currentUserId);
+    @Transactional
+    public DocumentDetailDto resendDocument(String docId, String currentUserId) {
+        Doc d = requireSender(docId, currentUserId);
         if (!"RECOLHIDO".equals(d.status)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Apenas documentos recolhidos podem ser reenviados.");
         }
         Instant now = Instant.now();
-        MutableStep next = findNextPendingStep(d);
-        if (next == null) {
-            d.status = "CONCLUIDO";
-            d.holderId = d.senderId;
-            d.holderSince = now;
-        } else {
-            next.status = "ATUAL";
-            next.receivedAt = now;
-            d.status = "EM_ASSINATURA";
-            d.holderId = next.userId;
-            d.holderSince = now;
-        }
-        log.info("Documento reenviado pelo remetente '{}': doc={} → detentor='{}'",
-                userName(currentUserId), d.id, userName(d.holderId));
-        return toDetail(d, currentUserId, now);
+        advanceOrComplete(d, now);
+        return finishAction(d, "REENVIAR", now, "Documento reenviado pelo remetente");
     }
 
-    public synchronized DocumentDetailDto forwardDocument(String docId, String currentUserId) {
-        StoredDoc d = requireSender(docId, currentUserId);
+    @Transactional
+    public DocumentDetailDto forwardDocument(String docId, String currentUserId) {
+        Doc d = requireSender(docId, currentUserId);
         if (!"EM_ASSINATURA".equals(d.status) && !"RECOLHIDO".equals(d.status)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Não é possível encaminhar no estado atual.");
         }
         Instant now = Instant.now();
-        MutableStep target = findCurrentStep(d);
+        Step target = findCurrentStep(d);
         if (target == null) {
             target = findNextPendingStep(d);
         }
@@ -380,95 +476,305 @@ public class DocumentService {
         }
         target.status = "PULADA";
         advanceOrComplete(d, now);
-        log.info("Etapa pulada pelo remetente '{}': doc={} → status={} | detentor='{}'",
-                userName(currentUserId), d.id, d.status, userName(d.holderId));
-        return toDetail(d, currentUserId, now);
+        return finishAction(d, "ENCAMINHAR", now, "Etapa pulada pelo remetente");
     }
 
-    public synchronized DocumentDetailDto reinviteSkipped(String docId, String currentUserId, String targetUserId) {
-        StoredDoc d = requireSender(docId, currentUserId);
+    @Transactional
+    public DocumentDetailDto reinviteSkipped(String docId, String currentUserId, String targetUserId) {
+        Doc d = requireSender(docId, currentUserId);
         if ("CANCELADO".equals(d.status)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Documento cancelado não pode ser reenviado.");
         }
         if (d.slotsUsed >= d.slotCapacity) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Limite de slots atingido.");
         }
-        if (userService.findById(targetUserId).isEmpty()) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Usuário informado não encontrado.");
-        }
+        UUID target = userService.findById(targetUserId).map(u -> u.id())
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST, "Usuário informado não encontrado."));
 
-        boolean hasSkipped = false;
-        for (MutableStep s : d.steps) {
-            if (s.userId.equals(targetUserId)) {
+        Step skipped = null;
+        for (Step s : d.steps) {
+            if (s.userId.equals(target)) {
                 if ("PULADA".equals(s.status)) {
-                    hasSkipped = true;
+                    skipped = s;
                 } else if ("ATUAL".equals(s.status) || "PENDENTE".equals(s.status) || "ASSINADA".equals(s.status)) {
                     throw new ResponseStatusException(HttpStatus.CONFLICT, "Este usuário já possui etapa ativa ou assinada.");
                 }
             }
         }
-        if (!hasSkipped) {
+        if (skipped == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Signatário não possui etapa pulada neste documento.");
         }
 
         Instant now = Instant.now();
-        MutableStep newStep = new MutableStep(d.steps.size() + 1, null, targetUserId, "PENDENTE", null, null, null);
+        int nextOrder = d.steps.stream().mapToInt(s -> s.order).max().orElse(0) + 1;
+        Step newStep = Step.fresh(nextOrder, target, "PENDENTE", null);
+        newStep.reinviteOf = skipped.id;
+        d.steps.add(newStep);
         if ("CONCLUIDO".equals(d.status) || "RECOLHIDO".equals(d.status)) {
             newStep.status = "ATUAL";
             newStep.receivedAt = now;
-            d.steps.add(newStep);
             d.status = "EM_ASSINATURA";
-            d.holderId = targetUserId;
+            d.holderId = target;
             d.holderSince = now;
-        } else {
-            d.steps.add(newStep);
         }
-
-        log.info("Signatário pulado '{}' reincluído por '{}' no doc={}.",
-                userName(targetUserId), userName(currentUserId), d.id);
-        return toDetail(d, currentUserId, now);
+        return finishAction(d, "REENVIAR_PULADO", now, "Signatário pulado reincluído");
     }
 
-    private void advanceOrComplete(StoredDoc d, Instant now) {
-        MutableStep next = findNextPendingStep(d);
+    // ---------------------------------------------------------------- regras auxiliares
+
+    private DocumentDetailDto finishAction(Doc d, String evento, Instant now, String logMsg) {
+        save(d);
+        Map<UUID, String> names = userService.namesById();
+        audit.record(evento, d.senderId, d.id, null, null, Map.of("novoStatus", d.status));
+        log.info("{}: doc={} ('{}') | status={} | detentor='{}'",
+                logMsg, d.id, d.title, d.status, names.get(d.holderId));
+        return toDetail(d, d.senderId, now, names);
+    }
+
+    private void advanceOrComplete(Doc d, Instant now) {
+        Step next = findNextPendingStep(d);
         if (next != null) {
             next.status = "ATUAL";
             next.receivedAt = now;
             d.status = "EM_ASSINATURA";
             d.holderId = next.userId;
-            d.holderSince = now;
         } else {
             d.status = "CONCLUIDO";
             d.holderId = d.senderId;
-            d.holderSince = now;
         }
+        d.holderSince = now;
     }
 
-    private StoredDoc requireDoc(String docId) {
-        StoredDoc d = docs.get(docId);
-        if (d == null) {
-            throw new NoSuchElementException("Documento não encontrado: " + docId);
-        }
-        return d;
-    }
-
-    private StoredDoc requireSender(String docId, String currentUserId) {
-        StoredDoc d = requireDoc(docId);
-        if (!currentUserId.equals(d.senderId)) {
+    private Doc requireSender(String docId, String currentUserId) {
+        Doc d = loadDoc(Sql.parseId(docId, "Documento"), true);
+        if (!UUID.fromString(currentUserId).equals(d.senderId)) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Apenas o remetente pode executar esta ação.");
         }
+        if (hasActiveLease(d.id)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Há uma assinatura em andamento neste documento. Tente em instantes.");
+        }
         return d;
     }
 
-    private MutableStep findCurrentStep(StoredDoc d) {
+    private static Step findCurrentStep(Doc d) {
         return d.steps.stream().filter(s -> "ATUAL".equals(s.status)).findFirst().orElse(null);
     }
 
-    private MutableStep findNextPendingStep(StoredDoc d) {
-        return d.steps.stream().filter(s -> "PENDENTE".equals(s.status)).findFirst().orElse(null);
+    private static Step findNextPendingStep(Doc d) {
+        return d.steps.stream().filter(s -> "PENDENTE".equals(s.status))
+                .min(Comparator.comparingInt(s -> s.order)).orElse(null);
     }
 
-    private DocumentSummaryDto toSummary(StoredDoc d, String currentUserId, Instant now) {
+    private static boolean isClosed(String status) {
+        return "CONCLUIDO".equals(status) || "CANCELADO".equals(status);
+    }
+
+    // ---------------------------------------------------------------- arquivo e versões
+
+    private void onCommit(Runnable r) {
+        afterCompletion(r, true);
+    }
+
+    private void onRollback(Runnable r) {
+        afterCompletion(r, false);
+    }
+
+    private void afterCompletion(Runnable r, boolean onCommit) {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            if (onCommit) {
+                r.run();
+            }
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCompletion(int status) {
+                if ((status == STATUS_COMMITTED) == onCommit) {
+                    r.run();
+                }
+            }
+        });
+    }
+
+    private static byte[] sha256(byte[] data) {
+        try {
+            return java.security.MessageDigest.getInstance("SHA-256").digest(data);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static byte[] encoded(X509Certificate c) {
+        try {
+            return c.getEncoded();
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Faz a gravação em disco acompanhar a transação: confirma no commit, desfaz no rollback. */
+    private void bindToTransaction(DocumentStorage.PendingWrite w) {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            w.commit();
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCompletion(int status) {
+                if (status == STATUS_COMMITTED) {
+                    w.commit();
+                } else {
+                    w.rollback();
+                }
+            }
+        });
+    }
+
+    private UUID insertVersion(Doc d, int number, String type, byte[] sha256, long size, UUID createdBy, Instant createdAt) {
+        UUID id = UUID.randomUUID();
+        db.sql("""
+                INSERT INTO document_versions (id, document_id, numero, tipo, sha256, tamanho, criado_por, criado_em)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""")
+                .params(id, d.id, number, type, sha256, size, createdBy, Sql.ts(createdAt))
+                .update();
+        return id;
+    }
+
+    /** Só para os dados fictícios: versão "assinada" sem assinatura real (repete o SHA-256 anterior). */
+    private UUID newSimulatedVersion(Doc d, UUID signer, Instant when) {
+        Map<String, Object> cur = currentVersionRow(d);
+        int number = d.currentVersion + 1;
+        UUID versionId = insertVersion(d, number, "ASSINADA", (byte[]) cur.get("sha256"),
+                ((Number) cur.get("tamanho")).longValue(), signer, when);
+        d.currentVersion = number;
+        return versionId;
+    }
+
+    private Map<String, Object> currentVersionRow(Doc d) {
+        return db.sql("SELECT sha256, tamanho FROM document_versions WHERE document_id = ? AND numero = ?")
+                .params(d.id, d.currentVersion).query().singleRow();
+    }
+
+    private byte[] readCurrentVersion(Doc d) {
+        return storage.read(d.path, (byte[]) currentVersionRow(d).get("sha256"));
+    }
+
+    // ---------------------------------------------------------------- persistência
+
+    private Doc loadDoc(UUID id, boolean forUpdate) {
+        List<Doc> found = db.sql("SELECT * FROM documents WHERE id = ?" + (forUpdate ? " FOR UPDATE" : ""))
+                .param(id).query(DocumentService::mapDoc).list();
+        if (found.isEmpty()) {
+            throw new NoSuchElementException("Documento não encontrado: " + id);
+        }
+        Doc d = found.get(0);
+        d.steps = db.sql(STEPS_SQL + " WHERE s.document_id = ? ORDER BY s.ordem")
+                .param(id).query(DocumentService::mapStep).list();
+        return d;
+    }
+
+    private List<Doc> loadAll() {
+        Map<UUID, Doc> docs = new LinkedHashMap<>();
+        for (Doc d : db.sql("SELECT * FROM documents").query(DocumentService::mapDoc).list()) {
+            docs.put(d.id, d);
+        }
+        db.sql(STEPS_SQL + " ORDER BY s.document_id, s.ordem").query((rs, n) -> {
+            Doc d = docs.get(Sql.uuid(rs, "document_id"));
+            if (d != null) {
+                d.steps.add(mapStep(rs, n));
+            }
+            return null;
+        }).list();
+        return new ArrayList<>(docs.values());
+    }
+
+    private static final String STEPS_SQL = """
+            SELECT s.*, c.fingerprint_sha256
+              FROM signature_steps s LEFT JOIN user_certificates c ON c.id = s.certificate_id""";
+
+    private void save(Doc d) {
+        persistSteps(d);
+        d.flowRevision++;
+        db.sql("""
+                UPDATE documents
+                   SET status = ?, detentor_id = ?, detentor_desde = ?, versao_atual = ?, revisao_fluxo = ?,
+                       slots_utilizados = ?,
+                       encerrado_em = CASE WHEN ? THEN COALESCE(encerrado_em, now()) ELSE NULL END
+                 WHERE id = ?""")
+                .params(d.status, d.holderId, Sql.ts(d.holderSince), d.currentVersion, d.flowRevision,
+                        d.slotsUsed, isClosed(d.status), d.id)
+                .update();
+    }
+
+    /**
+     * Grava as etapas. As que ficam ATUAL vão por último: o índice único "uma etapa ATUAL por
+     * documento" não é adiável, então a antiga precisa deixar de ser ATUAL antes.
+     */
+    private void persistSteps(Doc d) {
+        List<Step> ordered = new ArrayList<>(d.steps);
+        ordered.sort(Comparator.comparing(s -> "ATUAL".equals(s.status)));
+        for (Step s : ordered) {
+            if (s.isNew) {
+                db.sql("""
+                        INSERT INTO signature_steps (id, document_id, ordem, user_id, status, slot, recebido_em, assinado_em,
+                            certificate_id, versao_assinada_id, declaracao_leitura_em, reenvio_de_id)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""")
+                        .params(s.id, d.id, s.order, s.userId, s.status, s.slot, Sql.ts(s.receivedAt), Sql.ts(s.signedAt),
+                                s.certificateId, s.signedVersionId, Sql.ts(s.declarationAt), s.reinviteOf)
+                        .update();
+                s.isNew = false;
+            } else {
+                db.sql("""
+                        UPDATE signature_steps
+                           SET status = ?, slot = ?, recebido_em = ?, assinado_em = ?, certificate_id = ?,
+                               versao_assinada_id = ?, declaracao_leitura_em = ?
+                         WHERE id = ?""")
+                        .params(s.status, s.slot, Sql.ts(s.receivedAt), Sql.ts(s.signedAt), s.certificateId,
+                                s.signedVersionId, Sql.ts(s.declarationAt), s.id)
+                        .update();
+            }
+        }
+    }
+
+    private static Doc mapDoc(ResultSet rs, int n) throws SQLException {
+        Doc d = new Doc();
+        d.id = Sql.uuid(rs, "id");
+        d.title = rs.getString("titulo");
+        d.status = rs.getString("status");
+        d.senderId = Sql.uuid(rs, "remetente_id");
+        d.holderId = Sql.uuid(rs, "detentor_id");
+        d.holderSince = Sql.instant(rs, "detentor_desde");
+        d.createdAt = Sql.instant(rs, "criado_em");
+        d.currentVersion = rs.getInt("versao_atual");
+        d.flowRevision = rs.getInt("revisao_fluxo");
+        d.slotCapacity = rs.getInt("capacidade_slots");
+        d.slotsUsed = rs.getInt("slots_utilizados");
+        d.sha256Original = rs.getBytes("sha256_original");
+        d.path = rs.getString("caminho_relativo");
+        return d;
+    }
+
+    private static Step mapStep(ResultSet rs, int n) throws SQLException {
+        Step s = new Step();
+        s.id = Sql.uuid(rs, "id");
+        s.order = rs.getInt("ordem");
+        int slot = rs.getInt("slot");
+        s.slot = rs.wasNull() ? null : slot;
+        s.userId = Sql.uuid(rs, "user_id");
+        s.status = rs.getString("status");
+        s.receivedAt = Sql.instant(rs, "recebido_em");
+        s.signedAt = Sql.instant(rs, "assinado_em");
+        s.certificateId = Sql.uuid(rs, "certificate_id");
+        s.certFingerprint = rs.getBytes("fingerprint_sha256");
+        s.signedVersionId = Sql.uuid(rs, "versao_assinada_id");
+        s.declarationAt = Sql.instant(rs, "declaracao_leitura_em");
+        s.reinviteOf = Sql.uuid(rs, "reenvio_de_id");
+        return s;
+    }
+
+    // ---------------------------------------------------------------- DTOs
+
+    private DocumentSummaryDto toSummary(Doc d, UUID me, Instant now, Map<UUID, String> names) {
         long days = Math.max(0, Duration.between(d.holderSince, now).toDays());
         String aging = "none";
         if ("EM_ASSINATURA".equals(d.status)) {
@@ -480,46 +786,46 @@ public class DocumentService {
 
         int curStep = 0;
         int signed = 0;
-        for (MutableStep s : d.steps) {
+        for (Step s : d.steps) {
             if ("ATUAL".equals(s.status)) curStep = s.order;
             if ("ASSINADA".equals(s.status)) signed++;
         }
         if (curStep == 0) curStep = signed;
 
-        boolean isSender = d.senderId.equals(currentUserId);
-        boolean canSign = "EM_ASSINATURA".equals(d.status) && d.holderId.equals(currentUserId);
+        boolean isSender = d.senderId.equals(me);
+        boolean canSign = "EM_ASSINATURA".equals(d.status) && d.holderId.equals(me);
 
         return new DocumentSummaryDto(
-                d.id, d.title, d.status,
-                d.senderId, userName(d.senderId),
-                d.holderId, userName(d.holderId),
+                d.id.toString(), d.title, d.status,
+                d.senderId.toString(), names.get(d.senderId),
+                d.holderId.toString(), names.get(d.holderId),
                 d.holderSince, days, aging,
                 curStep, d.steps.size(),
                 canSign, isSender
         );
     }
 
-    private DocumentDetailDto toDetail(StoredDoc d, String currentUserId, Instant now) {
-        DocumentSummaryDto s = toSummary(d, currentUserId, now);
+    private DocumentDetailDto toDetail(Doc d, UUID me, Instant now, Map<UUID, String> names) {
+        DocumentSummaryDto s = toSummary(d, me, now, names);
         List<SignatureStepDto> stepDtos = d.steps.stream()
+                .sorted(Comparator.comparingInt(st -> st.order))
                 .map(st -> new SignatureStepDto(
-                        st.order, st.slot, st.userId, userName(st.userId),
-                        st.status, st.receivedAt, st.signedAt, st.certFingerprint))
+                        st.order, st.slot, st.userId.toString(), names.get(st.userId),
+                        st.status, st.receivedAt, st.signedAt, Sql.shortFp(st.certFingerprint)))
                 .toList();
 
         List<UserDto> skippedUsers = new ArrayList<>();
         if (s.isSender() && !"CANCELADO".equals(d.status) && d.slotsUsed < d.slotCapacity) {
-            Set<String> activeOrSigned = new HashSet<>();
-            for (MutableStep st : d.steps) {
+            Set<UUID> activeOrSigned = new HashSet<>();
+            for (Step st : d.steps) {
                 if ("ATUAL".equals(st.status) || "PENDENTE".equals(st.status) || "ASSINADA".equals(st.status)) {
                     activeOrSigned.add(st.userId);
                 }
             }
-            Set<String> added = new HashSet<>();
-            for (MutableStep st : d.steps) {
+            Set<UUID> added = new HashSet<>();
+            for (Step st : d.steps) {
                 if ("PULADA".equals(st.status) && !activeOrSigned.contains(st.userId) && added.add(st.userId)) {
-                    userService.findById(st.userId).ifPresent(u ->
-                            skippedUsers.add(new UserDto(u.id(), u.fullName(), u.id().equals(currentUserId))));
+                    skippedUsers.add(new UserDto(st.userId.toString(), names.get(st.userId), st.userId.equals(me)));
                 }
             }
         }
@@ -531,7 +837,7 @@ public class DocumentService {
                 s.receivedAt(), s.daysWithUser(), s.agingLevel(),
                 s.currentStep(), s.totalSteps(),
                 s.canSign(), s.isSender(),
-                d.createdAt, d.sha256, d.slotCapacity, d.slotsUsed,
+                d.createdAt, HexFormat.of().formatHex(d.sha256Original), d.slotCapacity, d.slotsUsed,
                 stepDtos,
                 s.isSender() && ("EM_ASSINATURA".equals(d.status) || "RECOLHIDO".equals(d.status)),
                 s.isSender() && "EM_ASSINATURA".equals(d.status),
@@ -539,59 +845,5 @@ public class DocumentService {
                 s.isSender() && ("EM_ASSINATURA".equals(d.status) || "RECOLHIDO".equals(d.status)),
                 skippedUsers
         );
-    }
-
-    private String userName(String userId) {
-        return userService.findById(userId).map(UserRecord::fullName).orElse(userId);
-    }
-
-    private static String shortFp(String fp) {
-        if (fp == null || fp.length() <= 17) return fp;
-        return fp.substring(0, 11) + "…" + fp.substring(fp.length() - 5);
-    }
-
-    private static String sha256Hex(byte[] data) {
-        try {
-            byte[] sum = MessageDigest.getInstance("SHA-256").digest(data);
-            return HexFormat.of().formatHex(sum);
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
-        }
-    }
-
-    private static byte[] buildMinimalPdf(String title, String docId, String sender) {
-        String stream = String.format(
-                "BT /F1 14 Tf 50 760 Td (%s) Tj 0 -24 Td /F1 11 Tf (ID: %s) Tj 0 -18 Td (Remetente: %s) Tj 0 -26 Td (Documento servido pelo backend Java Spring Boot.) Tj ET",
-                escapePdf(title), escapePdf(docId), escapePdf(sender));
-
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        writeAscii(out, "%PDF-1.4\n");
-        List<Integer> offsets = new ArrayList<>();
-        writePdfObj(out, offsets, 1, "<< /Type /Catalog /Pages 2 0 R >>");
-        writePdfObj(out, offsets, 2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
-        writePdfObj(out, offsets, 3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>");
-        writePdfObj(out, offsets, 4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
-        writePdfObj(out, offsets, 5, "<< /Length " + stream.length() + " >>\nstream\n" + stream + "\nendstream");
-
-        int xref = out.size();
-        writeAscii(out, "xref\n0 " + (offsets.size() + 1) + "\n0000000000 65535 f \n");
-        for (int off : offsets) {
-            writeAscii(out, String.format("%010d 00000 n \n", off));
-        }
-        writeAscii(out, "trailer\n<< /Size " + (offsets.size() + 1) + " /Root 1 0 R >>\nstartxref\n" + xref + "\n%%EOF\n");
-        return out.toByteArray();
-    }
-
-    private static void writePdfObj(ByteArrayOutputStream out, List<Integer> offsets, int num, String body) {
-        offsets.add(out.size());
-        writeAscii(out, num + " 0 obj\n" + body + "\nendobj\n");
-    }
-
-    private static void writeAscii(ByteArrayOutputStream out, String s) {
-        out.writeBytes(s.getBytes(StandardCharsets.ISO_8859_1));
-    }
-
-    private static String escapePdf(String s) {
-        return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)");
     }
 }

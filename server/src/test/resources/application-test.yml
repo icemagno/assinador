@@ -1,0 +1,11 @@
+# Testes: banco embutido temporário (apagado ao final), porta livre, PDFs em pasta temporária,
+# chave de token em memória.
+assinador:
+  storage:
+    root: ${java.io.tmpdir}/assinador-test-${random.uuid}
+  token:
+    key-file: ""
+  db:
+    embedded:
+      data-dir: ""
+      port: 0

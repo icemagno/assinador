@@ -134,7 +134,8 @@ func (m *Manager) Unlock(sess keys.KeySession) error {
 
 // Use executa uma operação criptográfica usando a chave privada aberta e reinicia
 // o TTL de 60 s. Retorna ErrKeyLocked se o keystore estiver fechado ou expirado.
-func (m *Manager) Use(fn func(cert *x509.Certificate, signer crypto.Signer) error) error {
+// chain traz os certificados da cadeia guardados no keystore (sem o do titular).
+func (m *Manager) Use(fn func(cert *x509.Certificate, chain []*x509.Certificate, signer crypto.Signer) error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -152,7 +153,7 @@ func (m *Manager) Use(fn func(cert *x509.Certificate, signer crypto.Signer) erro
 	}
 	cert := m.activeSession.Certificate()
 
-	if err := fn(cert, signer); err != nil {
+	if err := fn(cert, m.activeSession.Chain(), signer); err != nil {
 		return err
 	}
 

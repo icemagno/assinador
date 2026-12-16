@@ -79,9 +79,22 @@ public final class DocumentDtos {
             List<TreeFolderDto> folders
     ) {}
 
-    public record SignRequestDto(
-            String certFingerprint,
-            String signatureBase64
+    public record PrepareSignatureRequestDto(
+            String certFingerprint
+    ) {}
+
+    public record PrepareSignatureResponseDto(
+            String leaseId,
+            int baseVersion,
+            String baseSha256,
+            Instant signingTime,
+            String preparedPdfBase64
+    ) {}
+
+    public record FinalizeSignatureRequestDto(
+            String leaseId,
+            String cmsBase64,
+            Boolean readDeclarationAccepted
     ) {}
 
     public record ReinviteRequestDto(

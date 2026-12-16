@@ -132,7 +132,7 @@ h3 {
 /* Login */
 .provider-tabs {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr 1fr 1fr;
   gap: 0.75rem;
   margin-bottom: 1.4rem;
 }
@@ -822,8 +822,7 @@ h3 {
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 0.6rem;
-  min-height: 180px;
-  max-height: 240px;
+  height: 240px; /* altura fixa: a janela não muda de tamanho ao mover pessoas entre as listas */
   overflow-y: auto;
   background: var(--surface-alt);
 }
@@ -930,4 +929,15 @@ h3 {
   margin-left: auto;
   font-size: 0.84rem;
   color: var(--muted);
+}
+
+.signer-hint {
+  font-size: 0.8rem;
+  color: #475569;
+  margin: -0.2rem 0 0.5rem;
+}
+
+.signer-hint.hint-error {
+  color: #b91c1c;
+  font-weight: 600;
 }

@@ -218,6 +218,17 @@ func (n *Native) SelectKeystoreFile(ctx context.Context) (string, error) {
 	return path, nil
 }
 
+// Foreground executa fn (que abre janela nativa de terceiros: seletor de certificado do
+// Windows, PIN do fabricante) trazendo essa janela para frente do navegador.
+func (n *Native) Foreground(fn func()) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	stopRaise := make(chan struct{})
+	go raiseOwnVisibleWindow(stopRaise)
+	defer close(stopRaise)
+	fn()
+}
+
 // ConfirmAction exibe uma caixa de confirmação nativa Win32 sempre em primeiro plano
 // (MB_TOPMOST | MB_SETFOREGROUND) para confirmar a titularidade dentro da janela de 60 s.
 func (n *Native) ConfirmAction(ctx context.Context, title, message string) (bool, error) {

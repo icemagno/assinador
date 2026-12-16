@@ -22,29 +22,35 @@ import (
 type ProviderType string
 
 const (
-	ProviderPKCS12 ProviderType = "pkcs12"
-	ProviderPKCS11 ProviderType = "pkcs11" // futuro: token USB / smartcard
+	ProviderPKCS12  ProviderType = "pkcs12"
+	ProviderPKCS11  ProviderType = "pkcs11"  // token USB / smartcard
+	ProviderWindows ProviderType = "windows" // certificado instalado no Windows (o do navegador)
 )
 
 var (
-	ErrNotImplemented      = errors.New("provedor ainda não implementado nesta versão")
-	ErrProviderNotFound    = errors.New("provedor de chave não encontrado")
-	ErrInvalidPIN          = errors.New("PIN/senha incorreto")
-	ErrInvalidKeystore     = errors.New("arquivo de keystore inválido ou corrompido")
-	ErrKeyMismatch         = errors.New("a chave privada não corresponde ao certificado")
-	ErrSessionClosed       = errors.New("sessão de chave fechada")
-	ErrDialogCanceled      = errors.New("operação cancelada pelo usuário")
-	ErrUnsupportedKeyType  = errors.New("tipo de chave pública não suportado")
-	ErrCertificateExpired  = errors.New("certificado fora do período de validade")
-	ErrMissingDigitalSign  = errors.New("certificado não possui uso digitalSignature")
+	ErrNotImplemented     = errors.New("provedor ainda não implementado nesta versão")
+	ErrProviderNotFound   = errors.New("provedor de chave não encontrado")
+	ErrInvalidPIN         = errors.New("PIN/senha incorreto")
+	ErrInvalidKeystore    = errors.New("arquivo de keystore inválido ou corrompido")
+	ErrKeyMismatch        = errors.New("a chave privada não corresponde ao certificado")
+	ErrSessionClosed      = errors.New("sessão de chave fechada")
+	ErrDialogCanceled     = errors.New("operação cancelada pelo usuário")
+	ErrUnsupportedKeyType = errors.New("tipo de chave pública não suportado")
+	ErrCertificateExpired = errors.New("certificado fora do período de validade")
+	ErrMissingDigitalSign = errors.New("certificado não possui uso digitalSignature")
+	ErrPINLocked          = errors.New("PIN do token BLOQUEADO por excesso de tentativas; desbloqueie-o com o PUK no programa do fabricante")
+	ErrTokenRemoved       = errors.New("token não encontrado: verifique se ele está conectado")
+	ErrNoTokenKey         = errors.New("o token não tem certificado com chave privada utilizável para assinatura")
 )
 
 // KeySource identifica de onde vem a chave (arquivo .p12, slot de token USB, etc.).
 type KeySource struct {
 	Type    ProviderType `json:"type"`
-	Path    string       `json:"-"` // não exposto diretamente para a UI
-	Library string       `json:"-"` // PKCS#11: caminho da biblioteca do fabricante (.dll/.so)
+	ID      string       `json:"id,omitempty"` // token: identificador estável (hash de fabricante+série)
+	Path    string       `json:"-"`            // não exposto diretamente para a UI
+	Library string       `json:"-"`            // PKCS#11: caminho da biblioteca do fabricante (.dll/.so)
 	SlotID  uint         `json:"slotId,omitempty"`
+	Serial  string       `json:"-"` // PKCS#11: fabricante|número de série do token
 	Label   string       `json:"label"`
 }
 
@@ -68,6 +74,18 @@ type KeySession interface {
 	Chain() []*x509.Certificate
 	Signer() (crypto.Signer, error)
 	Close() error
+}
+
+// PINWarner é implementado por provedores que sabem avisar que o PIN está perto de
+// bloquear (tokens). O aviso é mostrado na janela do PIN.
+type PINWarner interface {
+	PINWarning(src KeySource) string
+}
+
+// PINManager é implementado por provedores em que o PIN, quando existe, é pedido por
+// outra janela (Windows/fabricante). Nesses casos o agente não abre a sua janela de PIN.
+type PINManager interface {
+	ManagesPIN() bool
 }
 
 // ProviderInfo descreve o estado de um provedor para a interface web.

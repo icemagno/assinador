@@ -90,6 +90,16 @@ type DocumentDetail struct {
 	SkippedUsers  []User          `json:"skippedUsers,omitempty"`
 }
 
+// PreparedSignature é a resposta do prepare: o PDF atual + campo de assinatura com o card
+// e o /Contents reservado, mais os dados para o agente conferir o acréscimo.
+type PreparedSignature struct {
+	LeaseID     string    `json:"leaseId"`
+	BaseVersion int       `json:"baseVersion"`
+	BaseSHA256  string    `json:"baseSha256"`
+	SigningTime time.Time `json:"signingTime"`
+	PreparedPDF []byte    `json:"preparedPdfBase64"`
+}
+
 // TreeFolder representa uma pasta de usuário (nível 0) e os documentos em sua posse (nível 1).
 type TreeFolder struct {
 	User      User              `json:"user"`
@@ -110,7 +120,10 @@ type Repository interface {
 	GetDocument(ctx context.Context, docID string) (DocumentDetail, error)
 	GetDocumentContent(ctx context.Context, docID string) (filename string, data []byte, err error)
 	CreateDocument(ctx context.Context, title string, pdfBytes []byte, signerIDs []string) (DocumentDetail, error)
-	SignDocument(ctx context.Context, docID string, certFingerprint string, signatureBytes []byte) (DocumentDetail, error)
+	// PrepareSignature reserva a assinatura (2 min) e devolve o PDF preparado pelo servidor.
+	PrepareSignature(ctx context.Context, docID string, certFingerprint string) (PreparedSignature, error)
+	// FinalizeSignature envia o CMS assinado no agente; o servidor confere e grava no PDF.
+	FinalizeSignature(ctx context.Context, docID string, leaseID string, cms []byte) (DocumentDetail, error)
 	CancelDocument(ctx context.Context, docID string) (DocumentDetail, error)
 	RecallDocument(ctx context.Context, docID string) (DocumentDetail, error)
 	ResendDocument(ctx context.Context, docID string) (DocumentDetail, error)
